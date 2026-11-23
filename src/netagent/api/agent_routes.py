@@ -25,6 +25,7 @@ from netagent.schemas import (
     EnrollRequest,
     HeartbeatRequest,
     InventoryRequest,
+    MetricBatchSubmission,
     RegistrationRequest,
     SimpleAck,
     TaskResultRequest,
@@ -223,6 +224,9 @@ def heartbeat(
         "server_time_epoch": time.time(),
         "heartbeat_interval_seconds": settings.agent_heartbeat_interval_seconds,
         "inventory_due": inventory_due,
+        "metrics_enabled": settings.agent_metrics_enabled,
+        "metrics_interval_seconds": settings.agent_metrics_interval_seconds,
+        "max_metric_payload_bytes": settings.metric_max_payload_bytes,
         "max_task_result_bytes": settings.agent_max_task_result_bytes,
         "task_signing_protocol": 2,
         "control_only_polling": True,
@@ -498,6 +502,60 @@ def traffic(
     )
     result["server_time_epoch"] = time.time()
     return result
+
+
+@router.post(
+    "/metrics",
+    tags=["Endpoint Agent"],
+    summary="ارسال دوره‌ای نمونه‌های متریک عامل",
+    description=(
+        "دریافت دسته‌ای نمونه‌های متریک عملکردی (پردازنده، حافظه، دیسک، رابط‌های شبکه) "
+        "از عامل احرازهویت‌شده. داده‌ها در قالب سری زمانی نرمال‌سازی‌شده ذخیره می‌شوند."
+    ),
+    responses={
+        **_responses(
+            "تأیید ذخیره‌سازی نمونه‌های متریک.",
+            {"stored": 5, "series_updated": 3, "server_time_epoch": 1793594400.5},
+            revoked=True,
+        ),
+        409: {"description": "دریافت متریک غیرفعال است یا شناسه تحویل با محتوای متفاوت تکرار شده است.",
+              "content": {"application/json": {"examples": {"default": {"value": {"detail": "delivery_id was already used with different samples"}}}}}},
+        413: {"description": "بدنه متریک از سقف بایت مجاز بیشتر است.",
+              "content": {"application/json": {"examples": {"default": {"value": {"detail": "بدنهٔ متریک بیش از حد مجاز است."}}}}}},
+    },
+)
+def submit_metrics(
+    request: Request,
+    body: MetricBatchSubmission,
+    authorization: str | None = Header(
+        default=None,
+        description=(
+            "هدر `Authorization: Bearer <توکن عامل>` صادرشده هنگام ثبت‌نام. "
+            "توکن مدیر در این مسیر پذیرفته نمی‌شود."
+        ),
+    ),
+) -> dict[str, Any]:
+    db, settings = _ctx(request)
+    agent = _agent_or_error(request, authorization)
+    if not settings.agent_metrics_enabled:
+        raise HTTPException(status_code=409, detail="دریافت متریک عامل غیرفعال است.")
+    metric_store = getattr(request.app.state, "metric_store", None)
+    if metric_store is None:
+        from netagent.services.metric_store import SqliteMetricStore
+        metric_store = SqliteMetricStore(db)
+
+    from netagent.services.metric_store import MetricBatchRejected, MetricDeliveryConflict
+    try:
+        return metric_store.ingest_agent_delivery(
+            [sample.model_dump() for sample in body.samples],
+            agent_id=agent["id"], delivery_id=body.delivery_id,
+        )
+    except MetricDeliveryConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except MetricBatchRejected as exc:
+        raise HTTPException(status_code=422, detail={"errors": exc.errors}) from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post(

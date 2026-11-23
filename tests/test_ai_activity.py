@@ -8,6 +8,7 @@ pruning bounds, and the admin API (auth + payloads).
 from __future__ import annotations
 
 import json
+import time
 from unittest.mock import patch
 
 import pytest
@@ -133,6 +134,69 @@ def test_trace_prune_keeps_bounded(db):
     assert len(db.list_ai_activity(limit=500)[0]) == 5
 
 
+def test_real_client_empty_stream_fallback_counts_two_provider_invocations(db, settings):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    stream_end = SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=None), finish_reason="stop")],
+                                 usage=SimpleNamespace(prompt_tokens=5, completion_tokens=0))
+    plain = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="fallback"), finish_reason="stop")],
+                            usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3))
+    create = Mock(side_effect=lambda **kwargs: iter([stream_end]) if kwargs["stream"] else plain)
+    client = LLMClient.__new__(LLMClient)
+    client._settings = settings
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    trace = ActivityTrace(db, task_type="alert_analysis", model="fake")
+    assert traced_chat(client, [{"role": "user", "content": "test"}], trace=trace) == "fallback"
+    trace.complete()
+    stats = db.get_event_observability_stats()["ai_observability"]
+    assert create.call_count == 2
+    assert stats["total_calls"] == 2 and stats["analysis_attempts"] == 1
+    assert stats["analysis_successes"] == 1
+    assert stats["prompt_tokens_recorded"] == 12 and stats["completion_tokens_recorded"] == 3
+    assert stats["total_tokens_recorded"] == 15 and stats["calls_with_complete_usage"] == 2
+    assert stats["token_totals_are_partial"] is False
+
+
+def test_busy_client_deferral_never_counts_an_unsent_provider_call(db, settings):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from netagent.agent.llm_client import LLMBusy
+
+    create = Mock()
+    client = LLMClient.__new__(LLMClient)
+    client._settings = settings
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    client._ensure_runtime()
+    client._generation_lock.acquire()
+    trace = ActivityTrace(db, task_type="alert_analysis", model="fake")
+    try:
+        with pytest.raises(LLMBusy):
+            traced_chat(client, [{"role": "user", "content": "test"}], trace=trace)
+        trace.deferred()
+        trace.fail("LLMBusy: model already in progress")
+        stats = db.get_event_observability_stats()["ai_observability"]
+        create.assert_not_called()
+        assert stats["total_calls"] == 0 and stats["analysis_attempts"] == 1
+        assert stats["analysis_deferrals"] == 1 and stats["analysis_failures"] == 0
+        assert stats["prompt_tokens_recorded"] is None and stats["completion_tokens_recorded"] is None
+    finally:
+        client._generation_lock.release()
+
+
+def test_completion_only_usage_keeps_unknown_prompt_and_total_unknown(db):
+    trace = ActivityTrace(db, task_type="alert_analysis", model="fake")
+    trace.model_call_started()
+    trace.stream_finished(completion_tokens=9)
+    trace.stream_finished(completion_tokens=9)  # same real termination ID
+    trace.complete()
+    stats = db.get_event_observability_stats()["ai_observability"]
+    assert stats["total_calls"] == 1 and stats["completion_tokens_recorded"] == 9
+    assert stats["prompt_tokens_recorded"] is None and stats["total_tokens_recorded"] is None
+    assert stats["calls_with_token_data"] == 1 and stats["calls_with_complete_usage"] == 0
+    assert stats["token_totals_are_partial"] is True
+
+
 # -- traced chat / streaming ---------------------------------------------------
 
 
@@ -216,7 +280,7 @@ def test_traced_chat_falls_back_on_empty_stream(db):
     row = db.get_ai_activity(trace.request_id)
     stages = [e["stage"] for e in row["timeline"]]
     assert stages == [
-        "REQUEST_CREATED", "SENT_TO_LLM", "RESPONSE_RECEIVED",
+        "REQUEST_CREATED", "SENT_TO_LLM", "MODEL_CALL_STARTED", "RESPONSE_RECEIVED",
     ]
 
 
@@ -249,7 +313,7 @@ def test_traced_chat_records_truncated_stream_finish_in_trace(db):
     row = db.get_ai_activity(trace.request_id)
     stages = [e["stage"] for e in row["timeline"]]
     assert stages == [
-        "REQUEST_CREATED", "SENT_TO_LLM", "FIRST_TOKEN_RECEIVED",
+        "REQUEST_CREATED", "SENT_TO_LLM", "MODEL_CALL_STARTED", "FIRST_TOKEN_RECEIVED",
         "STREAM_FINISHED",
     ]
     finish = row["timeline"][-1]
@@ -297,6 +361,9 @@ def test_worker_records_batch_activity(db, settings):
     row = items[0]
     assert row["status"] == "COMPLETED"
     assert [r["alert_id"] for r in row["refs"]] == sorted(ids)
+    stats = db.get_event_observability_stats()["ai_observability"]
+    assert stats["analysis_attempts"] == 1 and stats["analysis_successes"] == 1
+    assert stats["queue"]["batches_dispatched"] == 1 and stats["queue"]["single_dispatched"] == 0
 
 
 def test_worker_offline_llm_records_failure_not_success(db, settings):

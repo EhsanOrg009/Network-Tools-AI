@@ -119,7 +119,8 @@ def settings(tmp_path: Path) -> Settings:
 
 @pytest.fixture()
 def db(settings: Settings) -> Database:
-    database = Database(settings.database_path)
+    database = Database(settings.database_path, analysis_intake_limit=settings.ai_analysis_intake_limit,
+                        observability_bucket_hours=settings.observability_bucket_hours)
     yield database
     database.close()
 
@@ -135,7 +136,7 @@ def client(settings, db, monkeypatch):
     settings.admin_api_token = ADMIN_TOKEN
     app = create_app(settings, start_monitor=False)
     # replace app-owned db with the fixture-owned one (auto-closed by fixture)
-    app.state.db = db
+    bind_test_database(app, db)
     with TestClient(app, headers=admin_headers()) as c:
         yield c
 
@@ -168,8 +169,20 @@ def make_client(database: Database, app_settings: Settings):
 
     app_settings.enable_monitor = False
     app = create_app(app_settings, start_monitor=False)
-    app.state.db = database
+    bind_test_database(app, database)
     return TestClient(app)
+
+
+def bind_test_database(app, database: Database):
+    """Keep every app-owned service on the fixture's single shared connection."""
+    previous = app.state.db
+    app.state.db = database
+    for name in ("monitor", "jobs", "metric_store", "scheduler", "retention", "ai_worker"):
+        service = getattr(app.state, name, None)
+        if service is not None:
+            service.db = database
+    if previous is not database:
+        previous.close()
 
 
 def admin_headers(actor: str | None = None) -> dict:
@@ -183,6 +196,8 @@ def admin_headers(actor: str | None = None) -> dict:
 def full_client(secure_settings, db) -> "TestClient":  # type: ignore[name-defined]
     c = make_client(db, secure_settings)
     yield c
+    c.app.state.scheduler.stop()
+    c.app.state.jobs.shutdown()
     c.close()
 
 
@@ -217,3 +232,15 @@ def claim_over_http(client, a_token: str, cap="inventory"):
     r = client.get("/api/agent/v1/tasks/next", headers=agent_headers(a_token))
     assert r.status_code == 200, r.text
     return r.json().get("task")
+
+
+def register_test_agent(database: Database, agent_id: str) -> str:
+    """A registered synthetic identity for storage unit tests (no network)."""
+    from netagent.security import hash_secret
+
+    database.create_agent(
+        agent_id=agent_id, token_hash=hash_secret(f"test-credential:{agent_id}"),
+        hostname=agent_id, platform="Linux", agent_version="1.1.0", origin=None,
+        heartbeat_interval=30, capabilities=["inventory", "metrics"],
+    )
+    return agent_id

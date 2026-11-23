@@ -482,6 +482,7 @@ class AlertAnalysisWorker:
         except LLMUnavailable as exc:
             error = f"{exc.__class__.__name__}: {exc}"
             self._defer_provider(row, exc)
+            trace.deferred()
             trace.fail(error, timeout="timeout" in error.lower())
         except Exception as exc:  # store precise failure; row becomes FAILED
             self.db.fail_alert_analysis(
@@ -621,6 +622,7 @@ class AlertAnalysisWorker:
             error = f"{exc.__class__.__name__}: {exc}"
             for alert_id in rows_by_id:
                 self._defer_provider(rows_by_id[alert_id], exc)
+            trace.deferred()
             trace.fail(error, timeout="timeout" in error.lower())
             self._failure_streak += 1
             return True

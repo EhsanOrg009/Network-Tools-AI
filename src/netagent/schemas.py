@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 SAFE_HOST_PATTERN = r"^[A-Za-z0-9]([A-Za-z0-9._-]{0,250}[A-Za-z0-9])?$"
 
@@ -617,3 +617,90 @@ class AlertAnalysis(BaseModel):
             "شناسه‌های خارج از فهرست داده‌شده در پرامپت نادیده گرفته می‌شوند."
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# Monitoring Foundation & Telemetry Schemas (v12)
+# ---------------------------------------------------------------------------
+
+
+class MetricItemDefinition(BaseModel):
+    """تعریف مشخصات یک قلم پایش و متریک در کاتالوگ."""
+
+    model_config = {"extra": "ignore"}
+
+    key: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z][A-Za-z0-9_.-]*$", description="کلید یکتا و پایدار متریک")
+    name: str = Field(min_length=1, max_length=100, description="نام خوانای متریک")
+    description: str | None = Field(default=None, max_length=4096, description="توضیح کاربرد متریک")
+    data_type: Literal["numeric", "counter", "rate", "gauge", "state", "text"] = Field(default="numeric", description="نوع داده متریک")
+    unit: str | None = Field(default=None, max_length=64, description="واحد سنجش: percent | bytes | packets | seconds | ms | count")
+    collection_source: str = Field(default="agent_push", min_length=1, max_length=64, description="منبع جمع‌آوری: agent_push | agent_task | server_icmp | server_tcp | snmp | synthetic")
+    interval_seconds: int = Field(default=60, ge=1, le=86400, description="دوره زمانی پیشنهادی بر حسب ثانیه")
+    enabled: bool = Field(default=True, description="وضعیت فعال/غیرفعال")
+    resource_type: str = Field(default="host", min_length=1, max_length=64, description="نوع منبع: host | interface | disk | filesystem | service | cpu")
+    metadata: dict[str, Any] = Field(default_factory=dict, description="تنظیمات یا فراداده تکمیلی")
+
+
+class MetricSampleSubmission(BaseModel):
+    """نمونه مقدار ثبت‌شده برای یک متریک مشخص و منبع وابسته."""
+
+    model_config = {"extra": "ignore"}
+
+    metric_key: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z][A-Za-z0-9_.-]*$", description="کلید متریک ثبت‌شده")
+    resource_type: str = Field(default="host", min_length=1, max_length=64, description="نوع منبع: host | interface | disk | service")
+    resource_name: str = Field(default="", max_length=256, description="شناسه منبع مشخص، مانند eth0 یا /dev/sda1")
+    value: float | int | str | bool | None = Field(default=None, description="مقدار متریک (عددی یا متنی)")
+    value_numeric: float | None = Field(default=None, strict=True, allow_inf_nan=False, description="مقدار عددی اختصاصی")
+    value_text: str | None = Field(default=None, max_length=4096, description="مقدار متنی یا وضعیت اختصاصی")
+    timestamp: str | None = Field(default=None, max_length=64, description="زمان نمونه‌برداری ISO؛ زمان بدون منطقه زمانی UTC محسوب می‌شود")
+    ts_epoch: float | None = Field(default=None, strict=True, allow_inf_nan=False, description="زمان نمونه‌برداری به ثانیه epoch")
+    source: str = Field(default="agent", min_length=1, max_length=64, description="منبع گزارش‌دهنده؛ در API عامل همواره agent است")
+    agent_id: str | None = Field(default=None, min_length=1, max_length=128, description="شناسه عامل ثبت‌شده؛ API عامل هویت را از اعتبارنامه تعیین می‌کند")
+    host_ip: str | None = Field(default=None, max_length=64, description="آدرس عددی میزبان برای جمع‌آورنده سمت سرور؛ در API عامل نادیده گرفته می‌شود")
+    metadata: dict[str, Any] = Field(default_factory=dict, description="فراداده اختیاری نمونه")
+
+
+class MetricBatchSubmission(BaseModel):
+    """مجموعه نمونه‌های متریک ارسالی از طرف عامل یا جمع‌آورنده‌ها."""
+
+    model_config = {"extra": "ignore"}
+
+    samples: list[MetricSampleSubmission] = Field(
+        min_length=1, max_length=500, description="فهرست نمونه‌های متریک"
+    )
+    delivery_id: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$",
+        description="شناسه ثابت تحویل عامل؛ تکرار همان شناسه و محتوا بدون ثبت دوباره تأیید می‌شود",
+    )
+
+
+class MetricScheduleCreate(BaseModel):
+    """ایجاد کار پایش زمان‌بندی‌شده."""
+
+    model_config = {"extra": "ignore"}
+
+    name: str = Field(min_length=1, max_length=100, description="نام کار زمان‌بندی‌شده")
+    target_type: str = Field(default="server_icmp", min_length=1, max_length=64, description="نوع جمع‌آورنده ثبت‌شده؛ داخلی: server_icmp | synthetic")
+    target_id: str = Field(min_length=1, max_length=100, description="شناسه هدف: آدرس IP یا شناسه عامل")
+    metric_keys: list[str] = Field(min_length=1, max_length=50, description="فهرست کلیدهای متریک برای پایش")
+    interval_seconds: int = Field(default=60, ge=5, le=86400, description="دوره زمانی پایش به ثانیه")
+    enabled: bool = Field(default=True, description="فعال یا غیرفعال")
+
+
+class RetentionPolicyRequest(BaseModel):
+    """درخواست پیش‌نمایش یا اعمال سیاست نگه‌داری و پاک‌سازی داده‌ها."""
+
+    model_config = {"extra": "forbid"}
+
+    keep_non_alert_events_days: int | None = Field(
+        default=None,
+        ge=1, le=3650,
+        description="تعداد روز نگه‌داری رویدادهای غیرهشدار؛ پیش‌فرض خالی یعنی غیرفعال بودن حذف شواهد خام",
+    )
+    keep_metric_samples_days: int | None = Field(default=30, ge=1, le=3650, description="روزهای نگه‌داری نمونه‌های متریک؛ null یعنی حذف غیرفعال")
+    keep_finished_background_jobs_days: int | None = Field(default=14, ge=1, le=3650, description="روزهای نگه‌داری کارهای عملیاتی خاتمه‌یافته؛ شواهد تحقیقی محفوظ‌اند")
+    keep_ai_activity_records: int | None = Field(default=1000, ge=1, le=10000, description="سقف فعالیت‌های عملیاتی پایان‌یافته؛ تحلیل امنیتی و فعالیت زنده محفوظ‌اند")
+    batch_size: int = Field(default=500, ge=1, le=2000, description="حداکثر ردیف حذف در هر دسته")
+    max_batches: int = Field(default=1, ge=1, le=10, description="حداکثر دسته برای هر گروه داده در یک درخواست")
+    dry_run: StrictBool = Field(default=True, description="پیش‌نمایش بدون حذف واقعی")
+    confirmed: StrictBool = Field(default=False, description="تأییدیه صریح مدیر برای حذف داده‌های مجاز")

@@ -90,6 +90,10 @@ class Settings(BaseSettings):
     enable_monitor: bool = True
     monitor_interval_seconds: float = 15.0
     max_events_per_prompt: int = Field(default=20, ge=1, le=200)
+    monitoring_scheduler_enabled: bool = True
+    monitoring_scheduler_poll_seconds: float = Field(default=5.0, ge=0.1, le=300)
+    monitoring_scheduler_max_jobs: int = Field(default=4, ge=1, le=32)
+    observability_bucket_hours: int = Field(default=90 * 24, ge=24, le=365 * 24)
 
     # --- Authorized scope (the only gate for active diagnostics) ---
     # Comma-separated CIDRs of networks you are authorized to assess.
@@ -147,6 +151,9 @@ class Settings(BaseSettings):
     agent_heartbeat_timeout_seconds: int = Field(default=180, ge=30, le=86400)
     agent_inventory_interval_seconds: int = Field(default=300, ge=30, le=86400)
     agent_inventory_history_limit: int = Field(default=20, ge=1, le=100)
+    agent_metrics_enabled: bool = True
+    agent_metrics_interval_seconds: int = Field(default=60, ge=5, le=86400)
+    metric_max_payload_bytes: int = Field(default=256 * 1024, ge=4096, le=4 * 1024 * 1024)
     agent_task_default_ttl_seconds: int = Field(default=600, ge=10, le=86400)
     agent_task_default_timeout_seconds: int = Field(default=120, ge=5, le=3600)
     agent_max_task_result_bytes: int = Field(default=256 * 1024, ge=4096, le=4 * 1024 * 1024)

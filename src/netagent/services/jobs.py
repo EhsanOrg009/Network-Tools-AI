@@ -54,6 +54,18 @@ class JobManager:
     def get(self, job_id):
         return self.db.get_background_job(job_id)
 
+    def is_active(self, job_id):
+        """A terminal deadline/cancellation can precede callable termination."""
+        # A dictionary membership read is an atomic snapshot; do not wait
+        # for a worker holding the manager lock during a durable claim retry.
+        return job_id in self._contexts
+
+    def request_cancel(self, job_id):
+        """Signal cooperative shutdown without waiting for database recovery."""
+        context = self._contexts.get(job_id)
+        if context is not None:
+            context.cancel.set()
+
     def cancel(self, job_id):
         with self._lock:
             job = self.get(job_id)
@@ -74,6 +86,9 @@ class JobManager:
                 return True
             except sqlite3.Error:
                 log.exception("job persistence unavailable; retaining result")
+                context = self._contexts.get(job_id)
+                if status == "running" and context is not None and context.cancel.is_set():
+                    return False
                 if self._stop.wait(1):
                     return False
 

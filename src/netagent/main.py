@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Depends, FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -17,7 +18,7 @@ from netagent.api.admin_routes import admin_access, router as admin_router
 from netagent.api.dashboard_routes import router as dashboard_router
 from netagent.api.docs_ui import rtl_swagger_ui_html
 from netagent.api.routes import router
-from netagent.api.request_limits import EnrollmentBodyLimit
+from netagent.api.request_limits import EnrollmentBodyLimit, monitoring_validation_error
 from netagent.config import Settings, load_settings
 from netagent.database import Database
 from netagent.services.monitoring import Monitor
@@ -123,14 +124,22 @@ def create_app(settings: Settings | None = None, start_monitor: bool | None = No
     if start_monitor is None:
         start_monitor = settings.enable_monitor
 
-    db = Database(settings.database_path, analysis_intake_limit=settings.ai_analysis_intake_limit)
+    db = Database(settings.database_path, analysis_intake_limit=settings.ai_analysis_intake_limit,
+                  observability_bucket_hours=settings.observability_bucket_hours)
     from netagent.services.signing import initialize as initialize_signing
     initialize_signing(db, settings)
     monitor = Monitor(db, settings)
     llm = LLMClient(settings) if settings.llm_enabled else None
     from netagent.services.ai_analysis import AlertAnalysisWorker
     from netagent.services.jobs import JobManager
+    from netagent.services.metric_store import SqliteMetricStore
+    from netagent.services.scheduler import MonitoringScheduler
+    from netagent.services.retention import RetentionManager
+
     jobs = JobManager(db, settings)
+    metric_store = SqliteMetricStore(db)
+    scheduler = MonitoringScheduler(db, metric_store, settings, jobs=jobs)
+    retention_mgr = RetentionManager(db)
 
     ai_worker = AlertAnalysisWorker(db, settings, llm) if (
         settings.ai_analysis_enabled and llm is not None
@@ -144,14 +153,19 @@ def create_app(settings: Settings | None = None, start_monitor: bool | None = No
                 monitor.start()
             if ai_worker is not None:
                 ai_worker.start()
+            if settings.monitoring_scheduler_enabled:
+                scheduler.start()
             yield
         finally:
+            scheduler_stopped = scheduler.stop()
             jobs_stopped = jobs.shutdown()
+            if jobs_stopped and not scheduler_stopped:
+                scheduler_stopped = scheduler.stop(timeout=0)
             ai_stopped = True
             if ai_worker is not None:
                 ai_stopped = ai_worker.stop()
             monitor_stopped = monitor.stop()
-            if jobs_stopped and ai_stopped and monitor_stopped:
+            if scheduler_stopped and jobs_stopped and ai_stopped and monitor_stopped:
                 if llm is not None:
                     llm.close()
                 db.close()
@@ -190,13 +204,17 @@ def create_app(settings: Settings | None = None, start_monitor: bool | None = No
     def docs_redirect() -> RedirectResponse:
         return RedirectResponse(url="/api/docs")
 
-    app.add_middleware(EnrollmentBodyLimit)
+    app.add_middleware(EnrollmentBodyLimit, metric_max_bytes=settings.metric_max_payload_bytes)
+    app.add_exception_handler(RequestValidationError, monitoring_validation_error)
     app.state.db = db
     app.state.settings = settings
     app.state.monitor = monitor
     app.state.llm = llm
     app.state.jobs = jobs
     app.state.ai_worker = ai_worker
+    app.state.metric_store = metric_store
+    app.state.scheduler = scheduler
+    app.state.retention = retention_mgr
     app.include_router(router, dependencies=[Depends(admin_access)])
     app.include_router(agent_router)
     app.include_router(admin_router, dependencies=[Depends(admin_access)])

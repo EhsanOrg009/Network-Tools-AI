@@ -171,12 +171,22 @@ class ResultSpool:
                 delivery_status TEXT NOT NULL DEFAULT 'pending',
                 next_retry_epoch REAL NOT NULL DEFAULT 0, last_error TEXT
             );
+            CREATE TABLE IF NOT EXISTS metric_outbox (
+                delivery_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL, created_epoch REAL NOT NULL,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                delivery_status TEXT NOT NULL DEFAULT 'pending',
+                next_retry_epoch REAL NOT NULL DEFAULT 0, last_error TEXT
+            );
         """)
         self.max_pending, self.max_bytes = max_pending, max_bytes
 
     def has_capacity(self):
         with self.lock:
-            pending, size = self.db.execute("SELECT count(*), coalesce(sum(length(payload_json)),0) FROM results").fetchone()
+            pending, size = self.db.execute(
+                "SELECT count(*), coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM "
+                "(SELECT payload_json FROM results UNION ALL SELECT payload_json FROM metric_outbox)"
+            ).fetchone()
             running = self.db.execute("SELECT count(*) FROM executions WHERE status='RUNNING'").fetchone()[0]
             return pending + running < self.max_pending and size + (running + 1) * 8 * 1024 * 1024 <= self.max_bytes
 
@@ -223,13 +233,64 @@ class ResultSpool:
                 (agent_id, time.time(), limit)).fetchall()]
 
     def failed_delivery(self, result_id, error):
+        self._defer_delivery("results", "result_id", result_id, error)
+
+    def _defer_delivery(self, table, key, identity, error):
         with self.lock, self.db:
-            row = self.db.execute("SELECT retry_count FROM results WHERE result_id=?", (result_id,)).fetchone()
+            row = self.db.execute(f"SELECT retry_count FROM {table} WHERE {key}=?", (identity,)).fetchone()
             if row:
                 attempt = row[0] + 1
                 delay = min(300, 2 ** min(attempt, 9)) + random.uniform(0, 1)
-                self.db.execute("UPDATE results SET retry_count=?, delivery_status='retry', next_retry_epoch=?, last_error=? WHERE result_id=?",
-                                (attempt, time.time() + delay, str(error)[:300], result_id))
+                self.db.execute(f"UPDATE {table} SET retry_count=?, delivery_status='retry', next_retry_epoch=?, last_error=? WHERE {key}=?",
+                                (attempt, time.time() + delay, str(error)[:300], identity))
+
+    def put_metrics(self, agent_id, samples, *, max_payload_bytes=256 * 1024):
+        """Store one immutable delivery before attempting HTTP; never expire it."""
+        if not agent_id or not samples or len(samples) > 500:
+            raise ValueError("metrics require an enrolled identity and 1..500 samples")
+        delivery_id = "met_" + uuid.uuid4().hex
+        collected = time.time()
+        prepared = []
+        for sample in samples:
+            item = dict(sample)
+            if item.get("timestamp") is None and item.get("ts_epoch") is None:
+                item["ts_epoch"] = collected
+            prepared.append(item)
+        payload = json.dumps({"delivery_id": delivery_id, "samples": prepared},
+                             ensure_ascii=False, allow_nan=False)
+        if len(payload.encode("utf-8")) > min(int(max_payload_bytes), 4 * 1024 * 1024):
+            raise ValueError("metric batch exceeds the server payload limit")
+        with self.lock, self.db:
+            if not self.has_metrics_capacity():
+                raise RuntimeError("result spool full; telemetry collection paused")
+            self.db.execute(
+                "INSERT INTO metric_outbox(delivery_id, agent_id, payload_json, created_epoch) VALUES(?,?,?,?)",
+                (delivery_id, agent_id, payload, collected),
+            )
+        return delivery_id
+
+    def has_metrics_capacity(self):
+        with self.lock:
+            pending = self.db.execute("SELECT COUNT(*) FROM metric_outbox").fetchone()[0]
+            return pending < max(1, self.max_pending // 2) and self.has_capacity()
+
+    def due_metrics(self, agent_id, limit=2):
+        with self.lock:
+            return [dict(row) for row in self.db.execute(
+                "SELECT * FROM metric_outbox WHERE agent_id=? AND next_retry_epoch<=? "
+                "ORDER BY created_epoch, delivery_id LIMIT ?", (agent_id, time.time(), max(1, min(limit, 8))),
+            ).fetchall()]
+
+    def failed_metrics_delivery(self, delivery_id, error):
+        self._defer_delivery("metric_outbox", "delivery_id", delivery_id, error)
+
+    def acknowledge_metrics(self, row, response):
+        if response.get("ack") != {"status": "stored", "agent_id": row["agent_id"], "delivery_id": row["delivery_id"]}:
+            return False
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM metric_outbox WHERE delivery_id=? AND agent_id=?",
+                            (row["delivery_id"], row["agent_id"]))
+        return True
 
     def acknowledge(self, row, response):
         expected = {"status": "stored", "result_id": row["result_id"],
@@ -694,10 +755,10 @@ def collect_optional_stats() -> dict:
                     key, value = line.split(":", 1)
                     meminfo[key.strip()] = int(value.strip().split()[0])
             total = meminfo.get("MemTotal", 0)
-            available = meminfo.get("MemAvailable", 0)
+            available = meminfo.get("MemAvailable")
             if total:
                 stats["memory"] = {"total_kb": total, "available_kb": available,
-                                   "used_percent": round(100 * (total - available) / total, 1)}
+                                   "used_percent": round(100 * (total - available) / total, 1) if available is not None else None}
         except (OSError, ValueError, IndexError):
             pass
     else:
@@ -709,8 +770,9 @@ def collect_optional_stats() -> dict:
             try:
                 d = json.loads(out)
                 total, free = int(d["t"]), int(d["f"])
-                stats["memory"] = {"total_kb": total, "available_kb": free,
-                                   "used_percent": round(100 * (total - free) / total, 1)}
+                if total > 0 and 0 <= free <= total:
+                    stats["memory"] = {"total_kb": total, "available_kb": free,
+                                       "used_percent": round(100 * (total - free) / total, 1)}
             except (ValueError, KeyError, TypeError):
                 pass
     return stats
@@ -721,16 +783,10 @@ def collect_optional_stats() -> dict:
 # ---------------------------------------------------------------------------
 
 
-def collect_traffic() -> dict:
-    """Per-interface byte counters + active TCP connections of THIS host.
-
-    Privacy: metadata only — no packet contents, no process names, no
-    per-process attribution. What the OS exposes unprivileged is what gets
-    reported; anything unavailable is reported as unavailable, never faked.
-    """
+def collect_interface_counters() -> tuple[list[dict], list[str]]:
+    """Shared OS counters for existing traffic reporting and metric telemetry."""
     errors: list[str] = []
     interfaces: list[dict] = []
-    connections: list[dict] = []
 
     if IS_WINDOWS:
         ps = ("Get-NetAdapterStatistics | Select-Object -First 20 "
@@ -748,6 +804,31 @@ def collect_traffic() -> dict:
                 errors.append(f"adapter statistics parse: {exc}")
         else:
             errors.append(err or "Get-NetAdapterStatistics unavailable")
+    else:
+        try:
+            with open("/proc/net/dev", encoding="utf-8") as fh:
+                for line in fh.readlines()[2:22]:
+                    if ":" not in line:
+                        continue
+                    iface, rest = line.split(":", 1)
+                    fields = rest.split()
+                    if len(fields) < 9:
+                        continue
+                    counters = {"interface": iface.strip()[:64], "rx_bytes": int(fields[0]), "tx_bytes": int(fields[8])}
+                    if len(fields) >= 16:
+                        counters.update(rx_packets=int(fields[1]), tx_packets=int(fields[9]),
+                                        errors=int(fields[2]) + int(fields[10]), drops=int(fields[3]) + int(fields[11]))
+                    interfaces.append(counters)
+        except (OSError, ValueError, IndexError) as exc:
+            errors.append(f"/proc/net/dev: {exc.__class__.__name__}")
+    return interfaces[:20], errors
+
+
+def collect_traffic() -> dict:
+    """Host-local counters and connections, using the shared OS collector."""
+    interfaces, errors = collect_interface_counters()
+    connections: list[dict] = []
+    if IS_WINDOWS:
         ps2 = ("Get-NetTCPConnection -State Established | Select-Object -First 50 "
                "@{n='l';e={$_.LocalAddress+':'+$_.LocalPort}},"
                "@{n='r';e={$_.RemoteAddress+':'+$_.RemotePort}},"
@@ -763,22 +844,6 @@ def collect_traffic() -> dict:
             except (ValueError, KeyError, TypeError) as exc:
                 errors.append(f"tcp connections parse: {exc}")
     else:
-        try:
-            with open("/proc/net/dev", encoding="utf-8") as fh:
-                for line in fh.readlines()[2:22]:
-                    if ":" not in line:
-                        continue
-                    iface, rest = line.split(":", 1)
-                    fields = rest.split()
-                    if len(fields) < 9:
-                        continue
-                    interfaces.append({
-                        "interface": iface.strip()[:64],
-                        "rx_bytes": int(fields[0]),
-                        "tx_bytes": int(fields[8]),
-                    })
-        except (OSError, ValueError, IndexError) as exc:
-            errors.append(f"/proc/net/dev: {exc.__class__.__name__}")
         rc, out, err = _run_cmd(["ss", "-tn"], timeout=10)
         if rc == 0:
             for line in out.splitlines()[1:]:
@@ -794,6 +859,46 @@ def collect_traffic() -> dict:
 
     return {"interfaces": interfaces[:20], "connections": connections,
             "errors": errors}
+
+
+def collect_system_metrics() -> list[dict]:
+    """Reuse memory/interface collectors; unavailable CPU utilization stays unknown."""
+    now = time.time()
+    samples: list[dict] = []
+    stats = collect_optional_stats()
+    memory = stats.get("memory") or {}
+    for key, value in (
+        ("system.memory.total", memory.get("total_kb") * 1024 if memory.get("total_kb") is not None else None),
+        ("system.memory.available", memory.get("available_kb") * 1024 if memory.get("available_kb") is not None else None),
+        ("system.memory.used_percent", memory.get("used_percent")),
+        ("system.cpu.utilization", stats.get("cpu_percent")),
+    ):
+        if value is not None:
+            samples.append({"metric_key": key, "resource_type": "host", "value_numeric": value,
+                            "ts_epoch": now, "source": "agent"})
+    if not IS_WINDOWS:
+        try:
+            with open("/proc/loadavg", "r", encoding="utf-8") as f:
+                load1 = float(f.read().split()[0])
+                samples.append({
+                    "metric_key": "system.cpu.load",
+                    "resource_type": "host",
+                    "value_numeric": load1,
+                    "ts_epoch": now,
+                    "source": "agent",
+                })
+        except (OSError, ValueError, IndexError):
+            pass
+    interfaces, errors = collect_interface_counters()
+    for interface in interfaces:
+        for key in ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "errors", "drops"):
+            if interface.get(key) is not None:
+                samples.append({"metric_key": f"network.interface.{key}", "resource_type": "interface",
+                                "resource_name": interface["interface"], "value_numeric": interface[key],
+                                "ts_epoch": now, "source": "agent"})
+    if errors:
+        print("metric interface collector: " + "; ".join(errors), file=sys.stderr)
+    return samples
 
 
 def collect_inventory(collectors_status: list | None = None) -> dict:
@@ -1277,6 +1382,10 @@ class EndpointAgent:
         # enroll/status subparsers don't carry the run-only flags; default them.
         self.heartbeat_interval = max(5, int(getattr(args, "heartbeat_interval", 30) or 30))
         self.inventory_interval = max(30, int(getattr(args, "inventory_interval", 300) or 300))
+        self.metrics_interval = min(86400, max(5, int(getattr(args, "metrics_interval", 60) or 60)))
+        self.enable_metrics = not bool(getattr(args, "disable_metrics", False))
+        self._metrics_supported = bool(self.state.data.get("metrics_supported", False))
+        self.max_metric_payload_bytes = 256 * 1024
         self.poll_interval = max(1.0, float(getattr(args, "poll_interval", 5.0) or 5.0))
         self.allow_admin_exec = bool(getattr(args, "allow_admin_exec", False))
         self.allow_admin_console = bool(getattr(args, "allow_admin_console", False))
@@ -1287,6 +1396,7 @@ class EndpointAgent:
         self.client: ApiClient | None = None
         self.last_heartbeat = 0.0
         self.last_inventory = 0.0
+        self.last_metrics = 0.0
         self.last_inventory_payload: dict | None = None
         self.spool: ResultSpool | None = None
         self.max_workers = min(4, max(1, int(getattr(args, "task_workers", 1))))
@@ -1377,6 +1487,14 @@ class EndpointAgent:
                 except (ApiError, OSError, ValueError) as exc:
                     spool.failed_delivery(row["result_id"], exc)
                     print(f"result delivery deferred: {type(exc).__name__}", file=sys.stderr)
+            for row in spool.due_metrics(self.state.agent_id or ""):
+                try:
+                    response = self.api().request("POST", "/api/agent/v1/metrics", payload=json.loads(row["payload_json"]))
+                    if not spool.acknowledge_metrics(row, response):
+                        raise ApiError(0, "server acknowledgment does not match this metric delivery")
+                except (ApiError, OSError, ValueError) as exc:
+                    spool.failed_metrics_delivery(row["delivery_id"], exc)
+                    print(f"metric delivery deferred: {type(exc).__name__}", file=sys.stderr)
         finally:
             self._delivery_lock.release()
 
@@ -1403,6 +1521,8 @@ class EndpointAgent:
 
     def capabilities(self) -> list[str]:
         caps = [*DIAGNOSTIC_CAPABILITIES, "task_signing_v2"]
+        if self.enable_metrics:
+            caps.append("metrics")
         if self.allow_admin_exec:
             caps.append("admin_exec")
         if self.allow_admin_console:
@@ -1573,6 +1693,16 @@ class EndpointAgent:
         }
         response = self.api().request("POST", "/api/agent/v1/heartbeat", payload=body)
         self.last_heartbeat = time.time()
+        self._metrics_supported = response.get("metrics_enabled") is True
+        interval = response.get("metrics_interval_seconds")
+        if isinstance(interval, int) and 5 <= interval <= 86400:
+            self.metrics_interval = interval
+        payload_limit = response.get("max_metric_payload_bytes")
+        if isinstance(payload_limit, int) and 4096 <= payload_limit <= 4 * 1024 * 1024:
+            self.max_metric_payload_bytes = payload_limit
+        if self.state.data.get("metrics_supported") != self._metrics_supported:
+            self.state.data["metrics_supported"] = self._metrics_supported
+            self.state.save()
         if (self.allow_admin_exec or self.allow_admin_console or self.allow_screenshot) and response.get("task_signing_protocol") == 2:
             credential = self.api().request("GET", "/api/agent/v1/signing-key")
             if credential.get("agent_id") != self.state.agent_id or credential.get("protocol_version") != 2:
@@ -1611,6 +1741,29 @@ class EndpointAgent:
                 print(f"traffic push failed: {exc}", file=sys.stderr)
         except Exception as exc:  # traffic must never break the loop
             print(f"traffic collector error: {exc}", file=sys.stderr)
+
+    def push_metrics(self, samples: list[dict] | None = None) -> dict | None:
+        """Enqueue telemetry durably; the existing delivery worker retries it."""
+        if not self.state.agent_id or not self.state.agent_token:
+            return None
+        try:
+            spool = self._ensure_spool()
+            if not spool.has_metrics_capacity():
+                raise RuntimeError("telemetry collection paused: spool is full")
+            if samples is None:
+                samples = collect_system_metrics()
+            if not samples:
+                return None
+            delivery_id = spool.put_metrics(self.state.agent_id, samples, max_payload_bytes=self.max_metric_payload_bytes)
+            return {"queued": len(samples), "delivery_id": delivery_id}
+        except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+            print(f"metrics collector: {exc}", file=sys.stderr)
+        return None
+
+    def _queue_due_metrics(self):
+        if self.enable_metrics and self._metrics_supported and time.time() - self.last_metrics >= self.metrics_interval:
+            self.push_metrics()
+            self.last_metrics = time.time()
 
     def poll_and_execute_task(self) -> None:
         if self._stop.is_set() or not self._ensure_spool().has_capacity():
@@ -1784,6 +1937,9 @@ class EndpointAgent:
                             return 2
                 if self.state.agent_token:
                     self._start_workers()
+                    # Previously advertised telemetry remains collectable
+                    # offline; the outbox owns retries and fixed timestamps.
+                    self._queue_due_metrics()
                     if time.time() - self.last_heartbeat >= self.heartbeat_interval:
                         hb = self.heartbeat()
                         # the server may adjust the cadence centrally (e.g.
@@ -1796,6 +1952,7 @@ class EndpointAgent:
                             self.push_inventory()
                         if self.enable_traffic:
                             self.push_traffic()
+                    self._queue_due_metrics()
                     self.poll_and_execute_task()
                 attempt = 0
             except ApiError as exc:
@@ -1845,6 +2002,10 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--state-file", default=None)
     run.add_argument("--heartbeat-interval", type=int, default=30)
     run.add_argument("--inventory-interval", type=int, default=300)
+    run.add_argument("--metrics-interval", type=int, default=60,
+                     help="دوره متریک در ثانیه؛ تنظیم مرکز هنگام heartbeat اعمال می‌شود")
+    run.add_argument("--disable-metrics", action="store_true",
+                     help="جمع‌آوری خودکار متریک محلی را غیرفعال کن")
     run.add_argument("--poll-interval", type=float, default=5.0)
     run.add_argument("--task-workers", type=int, default=1, choices=range(1, 5),
                      help="تعداد worker اجرای تسک؛ پیش‌فرض یک، حداکثر چهار")

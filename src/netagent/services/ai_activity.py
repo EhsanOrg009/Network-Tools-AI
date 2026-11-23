@@ -42,6 +42,7 @@ class ActivityTrace:
                  prompt_version: str | None = None,
                  context_summary: str | None = None):
         self.db = db
+        self._model_call_id: str | None = None
         try:
             self.request_id = db.create_ai_activity(
                 request_id=f"act_{uuid.uuid4().hex[:24]}",
@@ -67,6 +68,14 @@ class ActivityTrace:
         """Recorded immediately before the request is handed over."""
         self.mark("SENT_TO_LLM", provider=provider, model=model)
 
+    def model_call_started(self) -> None:
+        """The client passed its lock/cooldown and is invoking the provider."""
+        self._model_call_id = uuid.uuid4().hex
+        self.mark("MODEL_CALL_STARTED", call_id=self._model_call_id)
+
+    def deferred(self) -> None:
+        self.mark("ANALYSIS_DEFERRED")
+
     def stream_finished(
         self, *, finish_reason: str | None = None,
         prompt_tokens: int | None = None, completion_tokens: int | None = None,
@@ -78,6 +87,7 @@ class ActivityTrace:
             finish_reason=finish_reason,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            call_id=self._model_call_id,
         )
 
     def first_token(self, first_token_ms: float, streaming: bool) -> None:
@@ -157,8 +167,10 @@ def traced_chat(
             text = llm.chat_stream(
                 messages, max_tokens=max_tokens, first_token_cb=_hook,
                 response_format=response_format,
+                call_started_cb=trace.model_call_started,
             )
         except LLMStreamEmpty:
+            _record_stream_meta(llm, trace)
             log.info("model produced no stream content; falling back")
         except LLMTruncated:
             # the *real* termination signal still belongs in the trace even
@@ -175,12 +187,15 @@ def traced_chat(
             trace.mark("RESPONSE_RECEIVED")
             return text
         try:
-            text = llm.chat(messages, max_tokens=max_tokens, response_format=response_format)
+            trace.sent(provider=_provider(llm), model=_model_name(llm))
+            text = llm.chat(messages, max_tokens=max_tokens, response_format=response_format,
+                            call_started_cb=trace.model_call_started)
             _record_stream_meta(llm, trace)
         except LLMTruncated:
             _record_stream_meta(llm, trace)
             raise
     else:
+        trace.model_call_started()
         text = llm.chat(messages)
     trace.mark("RESPONSE_RECEIVED")
     return text
@@ -208,6 +223,9 @@ def _model_name(llm: Any) -> str | None:
 def _token_count(usage: Any, field: str) -> int | None:
     value = getattr(usage, field, None) if usage is not None else None
     try:
-        return int(value) if value is not None else None
+        if value is None or isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
+            return None
+        count = int(value)
+        return count if count >= 0 else None
     except (TypeError, ValueError):
         return None

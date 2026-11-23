@@ -76,6 +76,7 @@ class Monitor:
 
         ingested = 0
         duplicates = 0
+        alerts = 0
         try:
             with self.db.transaction():
                 for ev in result.events:
@@ -85,9 +86,18 @@ class Monitor:
                         duplicates += 1
                     else:
                         ingested += 1
+                        if getattr(ev, "alert", None) is not None:
+                            alerts += 1
                 self._persist_state(result.cursor)
                 if result.recovery_warning:
                     self.db.set_meta("eve_recovery_warning", result.recovery_warning)
+                if ingested > 0 or duplicates > 0 or result.malformed > 0 or alerts > 0:
+                    self.db.record_event_ingest_stats(
+                        events_ingested=ingested,
+                        duplicates_skipped=duplicates,
+                        malformed_skipped=result.malformed,
+                        alerts_created=alerts,
+                    )
             self.tailer.acknowledge(persist=False)
         except Exception as exc:
             self.last_error = f"store failed: {exc.__class__.__name__}"
@@ -162,6 +172,7 @@ class Monitor:
                 "consecutive_errors": self.consecutive_errors,
                 "events_ingested": self.events_ingested,
                 "duplicates_skipped": self.duplicates_skipped,
+                "lifetime_duplicates_skipped": self.db.get_total_duplicates_skipped(),
                 "malformed_skipped": self.malformed_skipped,
                 "rotations": self.rotations,
                 "recovery_warning": self.recovery_warning,

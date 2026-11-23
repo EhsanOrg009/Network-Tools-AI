@@ -18,6 +18,7 @@ import re
 import threading
 import time
 from functools import wraps
+from typing import Callable
 
 import httpx
 
@@ -186,6 +187,7 @@ class LLMClient:
         max_tokens: int | None = None,
         *,
         response_format: dict | None = None,
+        call_started_cb: Callable[[], None] | None = None,
     ) -> str:
         """Send a chat completion and return assistant text content.
 
@@ -208,6 +210,8 @@ class LLMClient:
             kwargs["timeout"] = self._request_timeout()
             if response_format is not None:
                 kwargs["response_format"] = response_format
+            if call_started_cb is not None:
+                call_started_cb()
             response = self._client.chat.completions.create(**kwargs)
         except APITimeoutError as exc:
             raise LLMTimeout("LLM request failed: APITimeoutError") from exc
@@ -252,6 +256,7 @@ class LLMClient:
         *,
         first_token_cb=None,
         response_format: dict | None = None,
+        call_started_cb: Callable[[], None] | None = None,
     ) -> str:
         """Chat completion with real streaming; the full text is returned so
         callers keep the same contract as :meth:`chat`, but timing milestones
@@ -281,6 +286,8 @@ class LLMClient:
             kwargs["timeout"] = self._request_timeout()
             if response_format is not None:
                 kwargs["response_format"] = response_format
+            if call_started_cb is not None:
+                call_started_cb()
             stream = self._client.chat.completions.create(**kwargs)
         except APITimeoutError as exc:
             raise LLMTimeout("LLM request failed: APITimeoutError") from exc

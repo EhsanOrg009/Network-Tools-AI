@@ -12,7 +12,7 @@ from contextlib import contextmanager
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -82,6 +82,7 @@ CREATE INDEX IF NOT EXISTS idx_alerts_sev ON alerts(severity);
 CREATE INDEX IF NOT EXISTS idx_alerts_sig ON alerts(signature_id);
 CREATE INDEX IF NOT EXISTS idx_alerts_src ON alerts(src_ip);
 CREATE INDEX IF NOT EXISTS idx_alerts_dest ON alerts(dest_ip);
+CREATE INDEX IF NOT EXISTS idx_alerts_flow ON alerts(flow_id);
 
 CREATE TABLE IF NOT EXISTS observations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -435,6 +436,112 @@ CREATE TABLE IF NOT EXISTS ai_action_proposals (
     dedupe_key TEXT NOT NULL UNIQUE
 );
 CREATE INDEX IF NOT EXISTS idx_aiactions_status ON ai_action_proposals(status, created_epoch);
+
+-- ---------------------------------------------------------------------------
+-- Monitoring Foundation & Event Observability (v12)
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS metric_items (
+    key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT,
+    data_type TEXT NOT NULL,
+    unit TEXT,
+    collection_source TEXT NOT NULL DEFAULT 'agent_push',
+    interval_seconds INTEGER NOT NULL DEFAULT 60,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    resource_type TEXT NOT NULL DEFAULT 'host',
+    metadata_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS metric_series (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    metric_key TEXT NOT NULL REFERENCES metric_items(key),
+    agent_id TEXT REFERENCES endpoint_agents(id),
+    host_ip TEXT,
+    resource_type TEXT NOT NULL DEFAULT 'host',
+    resource_name TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    last_epoch REAL,
+    last_value_numeric REAL,
+    last_value_text TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_metric_series_key ON metric_series(metric_key);
+CREATE INDEX IF NOT EXISTS idx_metric_series_agent ON metric_series(agent_id, last_epoch);
+
+CREATE TABLE IF NOT EXISTS metric_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    series_id INTEGER NOT NULL REFERENCES metric_series(id),
+    ts TEXT NOT NULL,
+    ts_epoch REAL NOT NULL,
+    value_numeric REAL,
+    value_text TEXT,
+    source TEXT NOT NULL DEFAULT 'agent',
+    metadata_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_metric_samples_series ON metric_samples(series_id, ts_epoch);
+CREATE INDEX IF NOT EXISTS idx_metric_samples_epoch ON metric_samples(ts_epoch);
+
+CREATE TABLE IF NOT EXISTS metric_delivery_receipts (
+    agent_id TEXT NOT NULL REFERENCES endpoint_agents(id),
+    delivery_id TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_epoch REAL NOT NULL,
+    PRIMARY KEY(agent_id, delivery_id)
+);
+
+CREATE TABLE IF NOT EXISTS event_ingestion_stats (
+    bucket_hour TEXT PRIMARY KEY,
+    events_ingested INTEGER NOT NULL DEFAULT 0,
+    duplicates_skipped INTEGER NOT NULL DEFAULT 0,
+    malformed_skipped INTEGER NOT NULL DEFAULT 0,
+    alerts_created INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_observability_stats (
+    bucket_hour TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK(mode IN ('single', 'batch', 'other')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    successes INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    deferrals INTEGER NOT NULL DEFAULT 0,
+    model_calls INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    calls_with_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    calls_with_completion_tokens INTEGER NOT NULL DEFAULT 0,
+    calls_with_token_data INTEGER NOT NULL DEFAULT 0,
+    calls_with_complete_usage INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    duration_ms REAL NOT NULL DEFAULT 0,
+    duration_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(bucket_hour, mode)
+);
+
+CREATE TABLE IF NOT EXISTS metric_schedules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    metric_keys_json TEXT NOT NULL,
+    interval_seconds INTEGER NOT NULL DEFAULT 60,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    next_run_epoch REAL NOT NULL,
+    last_run_epoch REAL,
+    last_run_status TEXT,
+    last_error TEXT,
+    run_token TEXT,
+    last_job_id TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_metric_sched_run ON metric_schedules(enabled, next_run_epoch);
 """
 
 
@@ -475,8 +582,10 @@ def _now_iso() -> str:
 
 
 class Database:
-    def __init__(self, path: str | Path, *, analysis_intake_limit: int = 1000):
+    def __init__(self, path: str | Path, *, analysis_intake_limit: int = 1000,
+                 observability_bucket_hours: int = 90 * 24):
         self.analysis_intake_limit = analysis_intake_limit
+        self.observability_bucket_hours = max(24, min(int(observability_bucket_hours), 365 * 24))
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -493,7 +602,11 @@ class Database:
             self._apply_additive_migrations()
             self._commit()
             from netagent.migrations import apply_migrations
-            apply_migrations(self._conn)
+            try:
+                apply_migrations(self._conn)
+            except BaseException:
+                self._conn.close()
+                raise
 
     def _archive_legacy_tables(self) -> None:
         for name in _LEGACY_ORPHAN_TABLES:
@@ -536,7 +649,10 @@ class Database:
         with self._lock:
             depth = self._transaction_depth
             savepoint = f"netagent_tx_{depth}"
-            self._conn.execute("BEGIN" if depth == 0 else f"SAVEPOINT {savepoint}")
+            # Reserve the WAL writer before reading state that will be
+            # updated. This prevents a read-snapshot upgrade from failing
+            # immediately when another connection commits an audit/write.
+            self._conn.execute("BEGIN IMMEDIATE" if depth == 0 else f"SAVEPOINT {savepoint}")
             self._transaction_depth += 1
             try:
                 yield
@@ -2737,6 +2853,7 @@ class Database:
 
     AI_ACTIVITY_STAGES = (
         "REQUEST_CREATED", "QUEUED", "CONTEXT_PREPARED", "SENT_TO_LLM",
+        "MODEL_CALL_STARTED", "ANALYSIS_DEFERRED",
         "FIRST_TOKEN_RECEIVED", "GENERATING", "TOOL_REQUESTED",
         "TOOL_COMPLETED", "RESPONSE_RECEIVED", "PERSISTED", "STREAM_FINISHED",
     )
@@ -2749,7 +2866,7 @@ class Database:
         """Create an activity row in RUNNING state. Only *real* milestones are
         ever added to the timeline — nothing is pre-filled."""
         now = _now_iso()
-        with self._lock:
+        with self.transaction():
             self._conn.execute(
                 """
                 INSERT INTO ai_activity(
@@ -2770,6 +2887,7 @@ class Database:
                     datetime.now(timezone.utc).timestamp(),
                 ),
             )
+            self._record_ai_observability(task_type, attempts=1)
             self._commit()
         self.prune_ai_activity()
         return request_id
@@ -2784,6 +2902,7 @@ class Database:
         finish_reason: str | None = None,
         prompt_tokens: int | None = None,
         completion_tokens: int | None = None,
+        call_id: str | None = None,
     ) -> None:
         """Append a *real* milestone to the timeline (idempotent-safe).
         Extra real metadata (provider/model, finish reason, token usage) is
@@ -2791,9 +2910,9 @@ class Database:
         if stage not in self.AI_ACTIVITY_STAGES:
             raise ValueError(f"unknown activity stage: {stage}")
         now = _now_iso()
-        with self._lock:
+        with self.transaction():
             row = self._conn.execute(
-                "SELECT timeline_json FROM ai_activity WHERE request_id = ?",
+                "SELECT timeline_json, task_type FROM ai_activity WHERE request_id = ?",
                 (request_id,),
             ).fetchone()
             if row is None:
@@ -2802,7 +2921,13 @@ class Database:
                 timeline = json.loads(row["timeline_json"] or "[]")
             except (TypeError, ValueError):
                 timeline = []
+            if stage == "STREAM_FINISHED" and call_id and any(
+                entry.get("stage") == stage and entry.get("call_id") == call_id for entry in timeline
+            ):
+                return
             entry: dict[str, Any] = {"stage": stage, "at": now}
+            if call_id:
+                entry["call_id"] = call_id
             if provider:
                 entry["provider"] = provider
             if model:
@@ -2823,6 +2948,22 @@ class Database:
                     "model = COALESCE(?, model) WHERE request_id = ?",
                     (provider, model, request_id),
                 )
+            if stage == "MODEL_CALL_STARTED":
+                self._record_ai_observability(row["task_type"], model_calls=1)
+            if stage == "STREAM_FINISHED":
+                usage = {}
+                for name, value in (("prompt_tokens", prompt_tokens), ("completion_tokens", completion_tokens)):
+                    if value is not None:
+                        if not isinstance(value, int) or value < 0:
+                            raise ValueError("provider token counts must be nonnegative integers")
+                        usage[name] = value
+                        usage[f"calls_with_{name}"] = 1
+                if usage:
+                    usage["calls_with_token_data"] = 1
+                    if prompt_tokens is not None and completion_tokens is not None:
+                        usage["calls_with_complete_usage"] = 1
+                        usage["total_tokens"] = prompt_tokens + completion_tokens
+                    self._record_ai_observability(row["task_type"], **usage)
             if stage in ("STREAM_FINISHED", "RESPONSE_RECEIVED") and (
                 finish_reason or prompt_tokens is not None or completion_tokens is not None
             ):
@@ -2876,9 +3017,9 @@ class Database:
         keeps precisely the stages that actually happened.
         """
         now = _now_iso()
-        with self._lock:
+        with self.transaction():
             row = self._conn.execute(
-                "SELECT created_epoch, timeline_json FROM ai_activity WHERE request_id = ?",
+                "SELECT created_epoch, timeline_json, task_type, final_at FROM ai_activity WHERE request_id = ?",
                 (request_id,),
             ).fetchone()
             if row is None:
@@ -2891,6 +3032,12 @@ class Database:
                 timeline = json.loads(row["timeline_json"] or "[]")
             except (TypeError, ValueError):
                 timeline = []
+            if row["final_at"] is None:
+                deferred = any(entry.get("stage") == "ANALYSIS_DEFERRED" for entry in timeline)
+                outcome = "deferrals" if deferred else "successes" if status == "COMPLETED" else "failures"
+                self._record_ai_observability(row["task_type"], **{
+                    outcome: 1, "duration_ms": duration_ms, "duration_count": 1,
+                })
             if status == "COMPLETED":
                 stages = {e.get("stage") for e in timeline if isinstance(e, dict)}
                 for stage in ("RESPONSE_RECEIVED", "PERSISTED"):
@@ -2910,6 +3057,7 @@ class Database:
                 ),
             )
             self._commit()
+        self.prune_ai_activity()
 
     @staticmethod
     def _activity_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -3000,18 +3148,15 @@ class Database:
             "recent_errors": recent_errors,
         }
 
-    def prune_ai_activity(self, keep: int = 1000) -> int:
-        with self._lock:
-            cur = self._conn.execute(
-                """
-                DELETE FROM ai_activity WHERE id NOT IN (
-                    SELECT id FROM ai_activity ORDER BY id DESC LIMIT ?
-                )
-                """,
-                (keep,),
-            )
-            self._commit()
-        return cur.rowcount
+    def prune_ai_activity(self, keep: int = 1000, *, batch_size: int = 500, max_batches: int = 1) -> int:
+        """Bound operational trace history; live/referenced/security traces survive."""
+        if keep < 0:
+            raise ValueError("keep must be nonnegative")
+        return self._purge_retention_batch(
+            "ai_activity", f"{self._AI_RETENTION_ELIGIBLE} AND id NOT IN (SELECT id FROM ai_activity "
+            f"WHERE {self._AI_RETENTION_ELIGIBLE} ORDER BY id DESC LIMIT ?)",
+            (keep,), batch_size, max_batches,
+        )
 
     # =========================================================================
     # Persistent knowledge base (v9): verified AI memory
@@ -3859,6 +4004,471 @@ class Database:
                 (session_id, limit, offset),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # =========================================================================
+    # Event Observability, Duplicate Ingestion Stats & Retention (v12)
+    # =========================================================================
+
+    _AI_STATS_FIELDS = (
+        "attempts", "successes", "failures", "deferrals", "model_calls",
+        "prompt_tokens", "completion_tokens", "calls_with_prompt_tokens",
+        "calls_with_completion_tokens", "duration_ms", "duration_count",
+        "calls_with_token_data", "calls_with_complete_usage", "total_tokens",
+    )
+
+    def _increment_counter(self, key: str, value: int | float) -> None:
+        # Called inside the same transaction as the operation being observed.
+        cast = "REAL" if isinstance(value, float) else "INTEGER"
+        self._conn.execute(
+            f"INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET "
+            f"value=CAST(CAST(meta.value AS {cast}) + CAST(excluded.value AS {cast}) AS TEXT)",
+            (key, str(value)),
+        )
+
+    def _observability_cutoff(self) -> str:
+        current = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        return (current - timedelta(hours=self.observability_bucket_hours - 1)).strftime("%Y-%m-%dT%H:00:00Z")
+
+    @staticmethod
+    def _ai_activity_mode(task_type: str) -> str:
+        return "batch" if task_type == "alert_analysis_batch" else "single" if task_type == "alert_analysis" else "other"
+
+    def _record_ai_observability(self, task_type: str, **values: int | float) -> None:
+        if any(name not in self._AI_STATS_FIELDS or value < 0 for name, value in values.items()):
+            raise ValueError("invalid AI observability counter")
+        mode = self._ai_activity_mode(task_type)
+        bucket = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:00:00Z")
+        fields = self._AI_STATS_FIELDS
+        names = ", ".join(fields)
+        updates = ", ".join(f"{name}={name}+excluded.{name}" for name in fields)
+        params = [bucket, mode, *(values.get(name, 0) for name in fields), _now_iso()]
+        self._conn.execute(
+            f"INSERT INTO ai_observability_stats(bucket_hour, mode, {names}, updated_at) "
+            f"VALUES ({','.join('?' for _ in params)}) ON CONFLICT(bucket_hour, mode) "
+            f"DO UPDATE SET {updates}, updated_at=excluded.updated_at", params,
+        )
+        for name, value in values.items():
+            self._increment_counter(f"ai_observability:{mode}:{name}", value)
+        self._conn.execute("DELETE FROM ai_observability_stats WHERE bucket_hour < ?", (self._observability_cutoff(),))
+
+    def record_event_ingest_stats(
+        self,
+        events_ingested: int = 0,
+        duplicates_skipped: int = 0,
+        malformed_skipped: int = 0,
+        alerts_created: int = 0,
+        bucket_hour: str | None = None,
+    ) -> None:
+        values = {"events_ingested": events_ingested, "duplicates_skipped": duplicates_skipped,
+                  "malformed_skipped": malformed_skipped, "alerts_created": alerts_created}
+        if any(not isinstance(value, int) or value < 0 for value in values.values()):
+            raise ValueError("ingestion counters must be nonnegative integers")
+        if bucket_hour is None:
+            bucket_hour = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:00:00Z")
+        else:
+            bucket = datetime.fromisoformat(bucket_hour)
+            bucket = bucket.replace(tzinfo=timezone.utc) if bucket.tzinfo is None else bucket.astimezone(timezone.utc)
+            if bucket.minute or bucket.second or bucket.microsecond or bucket > datetime.now(timezone.utc):
+                raise ValueError("ingestion bucket must be a current or past UTC hour")
+            bucket_hour = bucket.strftime("%Y-%m-%dT%H:00:00Z")
+        now_iso = _now_iso()
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO event_ingestion_stats(
+                    bucket_hour, events_ingested, duplicates_skipped,
+                    malformed_skipped, alerts_created, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bucket_hour) DO UPDATE SET
+                    events_ingested = events_ingested + excluded.events_ingested,
+                    duplicates_skipped = duplicates_skipped + excluded.duplicates_skipped,
+                    malformed_skipped = malformed_skipped + excluded.malformed_skipped,
+                    alerts_created = alerts_created + excluded.alerts_created,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    bucket_hour, events_ingested, duplicates_skipped,
+                    malformed_skipped, alerts_created, now_iso,
+                ),
+            )
+            for name, value in values.items():
+                self._increment_counter(f"observability:{name}", value)
+            self._conn.execute("DELETE FROM event_ingestion_stats WHERE bucket_hour < ?", (self._observability_cutoff(),))
+
+    def get_total_duplicates_skipped(self) -> int:
+        with self._lock:
+            value = self.get_meta("observability:duplicates_skipped")
+            return int(value) if value is not None else 0
+
+    def _semantic_alert_frequencies(self, since_epoch: float, until_epoch: float) -> list[dict[str, Any]]:
+        """Read-only repetition measurements; no event is merged or gated."""
+        rows = self._conn.execute(
+            "SELECT signature_id, src_ip, severity, COUNT(*) AS alert_count FROM alerts "
+            "WHERE ts_epoch>=? AND ts_epoch<=? GROUP BY signature_id, src_ip, severity "
+            "HAVING COUNT(*)>1 ORDER BY alert_count DESC, signature_id, src_ip LIMIT 20",
+            (since_epoch, until_epoch),
+        ).fetchall()
+        groups = []
+        for row in rows:
+            activity = self._conn.execute("""
+                SELECT COUNT(*) AS attempts,
+                       SUM((SELECT COUNT(*) FROM json_each(CASE WHEN json_valid(a.timeline_json) THEN a.timeline_json ELSE '[]' END) t
+                            WHERE json_extract(CASE WHEN t.type='object' THEN t.value ELSE '{}' END, '$.stage')='MODEL_CALL_STARTED')) AS calls
+                FROM ai_activity a WHERE a.created_epoch>=? AND EXISTS (
+                    SELECT 1 FROM json_each(CASE WHEN json_valid(a.ref_json) THEN a.ref_json ELSE '[]' END) r
+                    JOIN alerts al ON al.id=COALESCE(
+                        json_extract(CASE WHEN r.type='object' THEN r.value ELSE '{}' END, '$.alert_id'),
+                        CASE WHEN json_extract(CASE WHEN r.type='object' THEN r.value ELSE '{}' END, '$.type')='alert'
+                             THEN json_extract(CASE WHEN r.type='object' THEN r.value ELSE '{}' END, '$.id') END)
+                    WHERE al.signature_id IS ? AND al.src_ip IS ? AND al.severity IS ?
+                      AND al.ts_epoch>=? AND al.ts_epoch<=?
+                )
+            """, (since_epoch, row["signature_id"], row["src_ip"], row["severity"], since_epoch, until_epoch)).fetchone()
+            groups.append({**dict(row), "retained_analysis_activities": int(activity["attempts"]),
+                           "model_calls_recorded": int(activity["calls"] or 0)})
+        return groups
+
+    def get_event_observability_stats(self, *, max_attempts: int = 3) -> dict[str, Any]:
+        now_epoch = datetime.now(timezone.utc).timestamp()
+        day_epoch = now_epoch - 86400
+        this_hour = datetime.fromtimestamp(now_epoch, timezone.utc).replace(minute=0, second=0, microsecond=0)
+        frequency_start = this_hour - timedelta(hours=23)
+
+        with self._lock:
+            event_hours = {row["hour"]: int(row["c"]) for row in self._conn.execute(
+                "SELECT strftime('%Y-%m-%dT%H:00:00Z', ts_epoch, 'unixepoch') AS hour, COUNT(*) AS c "
+                "FROM events WHERE ts_epoch>=? AND ts_epoch<=? GROUP BY hour",
+                (frequency_start.timestamp(), now_epoch),
+            )}
+            alert_hours = {row["hour"]: int(row["c"]) for row in self._conn.execute(
+                "SELECT strftime('%Y-%m-%dT%H:00:00Z', ts_epoch, 'unixepoch') AS hour, COUNT(*) AS c "
+                "FROM alerts WHERE ts_epoch>=? AND ts_epoch<=? GROUP BY hour",
+                (frequency_start.timestamp(), now_epoch),
+            )}
+            frequency = []
+            for index in range(24):
+                bucket = (frequency_start + timedelta(hours=index)).strftime("%Y-%m-%dT%H:00:00Z")
+                frequency.append({"bucket_hour": bucket, "events": event_hours.get(bucket, 0), "alerts": alert_hours.get(bucket, 0)})
+            # Events
+            ev_total = int(self._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+            ev_24h = int(self._conn.execute(
+                "SELECT COUNT(*) FROM events WHERE ts_epoch >= ? AND ts_epoch <= ?", (day_epoch, now_epoch)
+            ).fetchone()[0])
+            type_rows = self._conn.execute(
+                "SELECT event_type, COUNT(*) AS c FROM events GROUP BY event_type ORDER BY c DESC"
+            ).fetchall()
+            ev_by_type = {r["event_type"] or "unknown": int(r["c"]) for r in type_rows}
+
+            # Alerts
+            al_total = int(self._conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0])
+            al_24h = int(self._conn.execute(
+                "SELECT COUNT(*) FROM alerts WHERE ts_epoch >= ? AND ts_epoch <= ?", (day_epoch, now_epoch)
+            ).fetchone()[0])
+            sev_rows = self._conn.execute(
+                "SELECT severity, COUNT(*) AS c FROM alerts GROUP BY severity ORDER BY severity ASC"
+            ).fetchall()
+            al_by_sev = {int(r["severity"] or 0): int(r["c"]) for r in sev_rows}
+
+            sig_rows = self._conn.execute(
+                """
+                SELECT signature_id, signature, severity, COUNT(*) AS c
+                FROM alerts
+                GROUP BY signature_id, signature, severity
+                ORDER BY c DESC LIMIT 10
+                """
+            ).fetchall()
+            top_sigs = [
+                {
+                    "signature_id": r["signature_id"],
+                    "signature": r["signature"],
+                    "severity": r["severity"],
+                    "count": int(r["c"]),
+                }
+                for r in sig_rows
+            ]
+            by_signature = {str(row["signature_id"]) if row["signature_id"] is not None else "unknown": int(row["c"])
+                            for row in self._conn.execute("SELECT signature_id, COUNT(*) AS c FROM alerts GROUP BY signature_id")}
+            semantic_groups = self._semantic_alert_frequencies(day_epoch, now_epoch)
+
+            # Ingestion & Duplicates
+            ingest_totals = {short: int(self.get_meta(f"observability:{name}") or 0) for short, name in (
+                ("ing", "events_ingested"), ("dup", "duplicates_skipped"),
+                ("mal", "malformed_skipped"), ("alt", "alerts_created"),
+            )}
+            recent_hourly = [
+                dict(r) for r in self._conn.execute(
+                    "SELECT * FROM event_ingestion_stats WHERE bucket_hour>=? ORDER BY bucket_hour DESC LIMIT 24",
+                    (frequency_start.strftime("%Y-%m-%dT%H:00:00Z"),),
+                ).fetchall()
+            ]
+
+            # AI Activity
+            ai_calls = int(self._conn.execute("SELECT COUNT(*) FROM ai_activity").fetchone()[0])
+            ai_status_rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS c FROM ai_activity GROUP BY status"
+            ).fetchall()
+            ai_by_status = {r["status"]: int(r["c"]) for r in ai_status_rows}
+
+            token_row = self._conn.execute(
+                """
+                SELECT COALESCE(SUM(prompt_tokens), 0) AS p_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS c_tokens,
+                       COUNT(prompt_tokens) AS prompt_count,
+                       COUNT(completion_tokens) AS completion_count,
+                       AVG(duration_ms) AS avg_duration
+                FROM ai_activity
+                """
+            ).fetchone()
+            by_mode = {mode: {name: float(self.get_meta(f"ai_observability:{mode}:{name}") or 0) if name == "duration_ms"
+                              else int(self.get_meta(f"ai_observability:{mode}:{name}") or 0)
+                              for name in self._AI_STATS_FIELDS} for mode in ("single", "batch", "other")}
+            ai_totals = {name: sum(mode[name] for mode in by_mode.values()) for name in self._AI_STATS_FIELDS}
+            analysis_totals = {name: by_mode["single"][name] + by_mode["batch"][name] for name in self._AI_STATS_FIELDS}
+            ai_recent = [dict(row) for row in self._conn.execute(
+                "SELECT * FROM ai_observability_stats WHERE bucket_hour>=? ORDER BY bucket_hour DESC, mode LIMIT 72",
+                (frequency_start.strftime("%Y-%m-%dT%H:00:00Z"),),
+            )]
+
+            # AI Analyses Queue Health
+            anal_status_rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS c FROM alert_analyses GROUP BY status"
+            ).fetchall()
+            anal_by_status = {r["status"]: int(r["c"]) for r in anal_status_rows}
+            intake_depth = int(self._conn.execute("SELECT COUNT(*) FROM ai_analysis_intake").fetchone()[0])
+            retry_depth = int(self._conn.execute(
+                "SELECT COUNT(*) FROM alert_analyses WHERE status='FAILED' AND attempts<? AND provider_failures<?",
+                (max_attempts, max_attempts),
+            ).fetchone()[0])
+            queue_depth = anal_by_status.get("PENDING", 0) + intake_depth + retry_depth
+
+            oldest_pending_row = self._conn.execute(
+                """
+                SELECT created_at FROM (
+                    SELECT created_at FROM alert_analyses WHERE status='PENDING' OR
+                        (status='FAILED' AND attempts<? AND provider_failures<?)
+                    UNION ALL SELECT created_at FROM ai_analysis_intake
+                )
+                ORDER BY created_at ASC LIMIT 1
+                """, (max_attempts, max_attempts),
+            ).fetchone()
+            oldest_pending_age_s: float | None = None
+            if oldest_pending_row and oldest_pending_row["created_at"]:
+                try:
+                    dt = datetime.fromisoformat(str(oldest_pending_row["created_at"]))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    oldest_pending_age_s = max(0.0, now_epoch - dt.timestamp())
+                except ValueError:
+                    pass
+
+            batch_count = int(self._conn.execute(
+                "SELECT COUNT(DISTINCT batch_id) FROM alert_analyses WHERE batch_id IS NOT NULL"
+            ).fetchone()[0])
+            single_count = int(self._conn.execute(
+                "SELECT COUNT(*) FROM alert_analyses WHERE batch_id IS NULL"
+            ).fetchone()[0])
+
+        return {
+            "events": {
+                "total": ev_total,
+                "last_24h": ev_24h,
+                "by_type": ev_by_type,
+                "count_scope": "retained_events",
+            },
+            "alerts": {
+                "total": al_total,
+                "last_24h": al_24h,
+                "by_severity": al_by_sev,
+                "top_signatures": top_sigs,
+                "by_signature_id": by_signature,
+                "semantic_groups_last_24h": semantic_groups,
+                "semantic_group_fields": ["signature_id", "src_ip", "severity"],
+            },
+            "frequency_hourly_utc": frequency,
+            "ingestion": {
+                "lifetime_events_ingested": int(ingest_totals["ing"]),
+                "lifetime_duplicates_skipped": int(ingest_totals["dup"]),
+                "lifetime_malformed_skipped": int(ingest_totals["mal"]),
+                "lifetime_alerts_created": int(ingest_totals["alt"]),
+                "recent_hourly": recent_hourly,
+                "tracking_started_at": self.get_meta("observability:started_at"),
+                "bucket_retention_hours": self.observability_bucket_hours,
+            },
+            "ai_observability": {
+                "total_calls": ai_totals["model_calls"],
+                "tracking_started_at": self.get_meta("ai_observability:started_at"),
+                "analysis_attempts": analysis_totals["attempts"],
+                "analysis_successes": analysis_totals["successes"],
+                "analysis_failures": analysis_totals["failures"],
+                "analysis_deferrals": analysis_totals["deferrals"],
+                "by_mode": by_mode,
+                "recent_hourly": ai_recent,
+                "retained_activity_count": ai_calls,
+                "by_status": ai_by_status,
+                "calls_with_token_data": ai_totals["calls_with_token_data"],
+                "calls_with_complete_usage": ai_totals["calls_with_complete_usage"],
+                "prompt_tokens_recorded": ai_totals["prompt_tokens"] if ai_totals["calls_with_prompt_tokens"] else None,
+                "completion_tokens_recorded": ai_totals["completion_tokens"] if ai_totals["calls_with_completion_tokens"] else None,
+                "total_tokens_recorded": ai_totals["total_tokens"] if ai_totals["calls_with_complete_usage"] else None,
+                "token_totals_are_partial": ai_totals["calls_with_complete_usage"] < ai_totals["model_calls"],
+                "avg_duration_ms": round(ai_totals["duration_ms"] / ai_totals["duration_count"], 1) if ai_totals["duration_count"] else None,
+                "retained_activity_usage": {
+                    "prompt_tokens": int(token_row["p_tokens"]) if token_row["prompt_count"] else None,
+                    "completion_tokens": int(token_row["c_tokens"]) if token_row["completion_count"] else None,
+                    "avg_duration_ms": round(float(token_row["avg_duration"]), 1) if token_row["avg_duration"] is not None else None,
+                    "model_call_count": None,
+                },
+                "queue": {
+                    "depth": queue_depth,
+                    "intake_depth": intake_depth,
+                    "retryable_failed_depth": retry_depth,
+                    "processing": anal_by_status.get("PROCESSING", 0),
+                    "oldest_pending_age_seconds": round(oldest_pending_age_s, 1) if oldest_pending_age_s is not None else None,
+                    "by_status": anal_by_status,
+                    "batches_dispatched": by_mode["batch"]["model_calls"],
+                    "single_dispatched": by_mode["single"]["model_calls"],
+                    "retained_analysis_batch_groups": batch_count,
+                    "retained_individual_analysis_rows": single_count,
+                },
+            },
+            "generated_at": _now_iso(),
+        }
+
+    _EVENT_RETENTION_PROTECTED = """(
+        event_type IS NULL OR lower(event_type)='alert'
+        OR EXISTS (SELECT 1 FROM alerts al WHERE al.event_id=events.id)
+        OR (flow_id IS NOT NULL AND EXISTS (SELECT 1 FROM alerts al WHERE al.flow_id=events.flow_id))
+        OR CASE WHEN json_valid(raw_json)
+                THEN json_type(raw_json, '$.alert') IS NOT NULL OR COALESCE(lower(json_extract(raw_json, '$.event_type'))='alert', 0)
+                ELSE 1 END
+    )"""
+    _JOB_RETENTION_ELIGIBLE = """(
+        status IN ('completed','failed','cancelled','interrupted') AND finished_at IS NOT NULL
+        AND kind='monitoring'
+        AND NOT EXISTS (SELECT 1 FROM metric_schedules ms WHERE ms.last_job_id=background_jobs.id AND ms.run_token IS NOT NULL)
+    )"""
+    _AI_RETENTION_ELIGIBLE = """(
+        status IN ('COMPLETED','FAILED','TIMEOUT')
+        AND task_type NOT IN ('alert_analysis','alert_analysis_batch','investigation','question','knowledge_question','diagnostic')
+        AND (ref_json IS NULL OR CASE WHEN json_valid(ref_json)
+             THEN json_type(ref_json)='array' AND json_array_length(ref_json)=0 ELSE 0 END)
+    )"""
+
+    def preview_retention_counts(
+        self,
+        keep_non_alert_events_days: int | None = None,
+        keep_metric_samples_days: int | None = 30,
+        keep_background_jobs_days: int | None = 14,
+        keep_ai_activity_records: int | None = 1000,
+        now_epoch: float | None = None,
+    ) -> dict[str, int]:
+        now_epoch = now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp()
+        counts: dict[str, int] = {
+            "eligible_non_alert_events": 0,
+            "protected_alert_events": 0,
+            "protected_evidence_events": 0,
+            "eligible_metric_samples": 0,
+            "eligible_finished_jobs": 0,
+            "eligible_ai_activity": 0,
+            "protected_ai_activity": 0,
+        }
+        with self._lock:
+            # Protected alerts count
+            counts["protected_alert_events"] = int(self._conn.execute(
+                "SELECT COUNT(*) FROM events WHERE lower(event_type)='alert' OR EXISTS (SELECT 1 FROM alerts al WHERE al.event_id=events.id)"
+            ).fetchone()[0])
+            counts["protected_evidence_events"] = int(self._conn.execute(
+                f"SELECT COUNT(*) FROM events WHERE {self._EVENT_RETENTION_PROTECTED}"
+            ).fetchone()[0])
+
+            if keep_non_alert_events_days is not None and keep_non_alert_events_days > 0:
+                cutoff = now_epoch - keep_non_alert_events_days * 86400
+                counts["eligible_non_alert_events"] = int(self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM events
+                    WHERE NOT {self._EVENT_RETENTION_PROTECTED}
+                      AND ts_epoch < ?
+                    """,
+                    (cutoff,),
+                ).fetchone()[0])
+
+            if keep_metric_samples_days is not None and keep_metric_samples_days > 0:
+                cutoff = now_epoch - keep_metric_samples_days * 86400
+                counts["eligible_metric_samples"] = int(self._conn.execute(
+                    "SELECT COUNT(*) FROM metric_samples WHERE ts_epoch < ?", (cutoff,)
+                ).fetchone()[0])
+
+            if keep_background_jobs_days is not None and keep_background_jobs_days > 0:
+                cutoff = now_epoch - keep_background_jobs_days * 86400
+                counts["eligible_finished_jobs"] = int(self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM background_jobs
+                    WHERE {self._JOB_RETENTION_ELIGIBLE}
+                      AND finished_at < ?
+                    """,
+                    (cutoff,),
+                ).fetchone()[0])
+            eligible_ai = int(self._conn.execute(
+                f"SELECT COUNT(*) FROM ai_activity WHERE {self._AI_RETENTION_ELIGIBLE}"
+            ).fetchone()[0])
+            counts["protected_ai_activity"] = int(self._conn.execute("SELECT COUNT(*) FROM ai_activity").fetchone()[0]) - eligible_ai
+            if keep_ai_activity_records is not None:
+                counts["eligible_ai_activity"] = max(0, eligible_ai - keep_ai_activity_records)
+
+        return counts
+
+    def _purge_retention_batch(self, table: str, eligible: str, params: Sequence[Any],
+                               batch_size: int, max_batches: int, *, order: str = "id", offset: int = 0) -> int:
+        """A finite number of guarded deletes, committed together by the caller."""
+        if table not in {"events", "metric_samples", "background_jobs", "ai_activity"}:
+            raise ValueError("unsupported housekeeping category")
+        if not 1 <= batch_size <= 2000 or not 1 <= max_batches <= 10:
+            raise ValueError("cleanup needs batch_size=1..2000 and max_batches=1..10")
+        deleted = 0
+        with self.transaction():
+            for _ in range(max_batches):
+                cur = self._conn.execute(
+                    f"DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE {eligible} "
+                    f"ORDER BY {order} LIMIT ? OFFSET ?)", (*params, batch_size, offset),
+                )
+                deleted += cur.rowcount
+                if cur.rowcount < batch_size:
+                    break
+        return deleted
+
+    def purge_non_alert_events(self, keep_days: int, batch_size: int = 500, *, max_batches: int = 1,
+                               now_epoch: float | None = None) -> int:
+        """Purge non-alert events older than keep_days.
+
+        Mandatory safety rule: events with event_type='alert' or referenced by
+        alerts(event_id) are strictly excluded and never deleted.
+        """
+        if keep_days <= 0:
+            return 0
+        cutoff = (now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp()) - keep_days * 86400
+        return self._purge_retention_batch(
+            "events", f"NOT {self._EVENT_RETENTION_PROTECTED} AND ts_epoch < ?",
+            (cutoff,), batch_size, max_batches, order="ts_epoch, id",
+        )
+
+    def purge_metric_samples(self, keep_days: int, batch_size: int = 500, *, max_batches: int = 1,
+                             now_epoch: float | None = None) -> int:
+        if keep_days <= 0:
+            return 0
+        cutoff = (now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp()) - keep_days * 86400
+        return self._purge_retention_batch(
+            "metric_samples", "ts_epoch < ?", (cutoff,), batch_size, max_batches, order="ts_epoch, id",
+        )
+
+    def purge_finished_background_jobs(self, keep_days: int, batch_size: int = 500, *, max_batches: int = 1,
+                                        now_epoch: float | None = None) -> int:
+        if keep_days <= 0:
+            return 0
+        cutoff = (now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp()) - keep_days * 86400
+        return self._purge_retention_batch(
+            "background_jobs", f"{self._JOB_RETENTION_ELIGIBLE} AND finished_at < ?",
+            (cutoff,), batch_size, max_batches, order="finished_at, id",
+        )
 
 
 def parse_iso_epoch(value: str | None) -> float | None:

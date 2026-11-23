@@ -214,3 +214,33 @@ def dashboard_settings(
             continue
         out[key] = str(value) if not isinstance(value, (str, int, float, bool)) else value
     return out
+
+
+@router.get(
+    "/event-stats",
+    summary="آمار تفصیلی و تداوم‌یافته رویدادها، هشدارها و فعالیت هوش مصنوعی",
+    description=(
+        "نمای تجمیعی و دقیق از تعداد کل رویدادها برحسب نوع، هشدارهای امنیتی برحسب "
+        "امضا و شدت، آمار پایدار موارد تکراری ردشده (duplicates_skipped) و شاخص‌های "
+        "واقعی مصرف مدل و صف تحلیل AI بدون داده‌های ساختگی."
+    ),
+    responses=_responses(
+        "آمار تفصیلی رویدادها و هوش مصنوعی.",
+        {
+            "events": {"total": 100, "last_24h": 50, "by_type": {"alert": 10, "dns": 90}},
+            "alerts": {"total": 10, "last_24h": 5, "by_severity": {1: 2, 2: 8}},
+            "ingestion": {"lifetime_duplicates_skipped": 5, "recent_hourly": []},
+        },
+    ),
+)
+def event_stats(
+    request: Request,
+    authorization: str | None = Header(
+        default=None,
+        description="هدر `Authorization: Bearer <ADMIN_API_TOKEN>`.",
+    ),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر."),
+) -> dict[str, Any]:
+    _guard(request, authorization, x_admin_actor)
+    db, settings = _ctx(request)
+    return db.get_event_observability_stats(max_attempts=settings.ai_analysis_max_attempts)

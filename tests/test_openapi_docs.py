@@ -47,6 +47,7 @@ EXPECTED_ENDPOINTS = {
     ("GET", "/api/agent/v1/tasks/next"),
     ("POST", "/api/agent/v1/tasks/{task_id}/result"),
     ("POST", "/api/agent/v1/traffic"),
+    ("POST", "/api/agent/v1/metrics"),
     # — administrator control plane (ADMIN_API_TOKEN credentials) —
     ("GET", "/api/admin/v1/agents"),
     ("GET", "/api/admin/v1/agents/{agent_id}"),
@@ -69,6 +70,7 @@ EXPECTED_ENDPOINTS = {
     ("GET", "/api/dashboard/v1/overview"),
     ("GET", "/api/dashboard/v1/healthz"),
     ("GET", "/api/dashboard/v1/settings"),
+    ("GET", "/api/dashboard/v1/event-stats"),
     ("POST", "/api/admin/v1/tasks"),
     ("GET", "/api/admin/v1/tasks"),
     ("GET", "/api/admin/v1/tasks/{task_id}"),
@@ -97,6 +99,17 @@ EXPECTED_ENDPOINTS = {
     ("POST", "/api/admin/v1/ai-actions/{action_id}/approve"),
     ("POST", "/api/admin/v1/ai-actions/{action_id}/reject"),
     ("GET", "/api/admin/v1/audit"),
+    ("GET", "/api/admin/v1/metrics/items"),
+    ("POST", "/api/admin/v1/metrics/items"),
+    ("GET", "/api/admin/v1/metrics/series"),
+    ("GET", "/api/admin/v1/metrics/samples"),
+    ("POST", "/api/admin/v1/metrics/samples"),
+    ("GET", "/api/admin/v1/monitoring/schedules"),
+    ("POST", "/api/admin/v1/monitoring/schedules"),
+    ("POST", "/api/admin/v1/monitoring/schedules/{schedule_id}/run"),
+    ("DELETE", "/api/admin/v1/monitoring/schedules/{schedule_id}"),
+    ("POST", "/api/admin/v1/retention/preview"),
+    ("POST", "/api/admin/v1/retention/apply"),
 }
 
 PERSIAN_RE = re.compile(r"[\u0600-\u06FF]")

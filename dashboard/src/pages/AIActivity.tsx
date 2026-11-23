@@ -59,6 +59,8 @@ const STAGE_LABEL: Record<string, string> = {
   QUEUED: "در صف ارسال",
   CONTEXT_PREPARED: "آماده‌سازی زمینه",
   SENT_TO_LLM: "ارسال به مدل (LLM)",
+  MODEL_CALL_STARTED: "شروع درخواست واقعی مدل",
+  ANALYSIS_DEFERRED: "تعویق تحلیل برای تلاش بعدی",
   FIRST_TOKEN_RECEIVED: "دریافت اولین توکن",
   GENERATING: "تولید پاسخ",
   TOOL_REQUESTED: "درخواست ابزار",

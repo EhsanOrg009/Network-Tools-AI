@@ -11,6 +11,7 @@ Hard separation rules (enforced structurally, not by prompt):
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any, Literal
 
@@ -33,6 +34,10 @@ from netagent.schemas import (
     DiagnosticTaskCreate,
     EnrollmentRejectBody,
     EnrollmentTokenCreate,
+    MetricBatchSubmission,
+    MetricItemDefinition,
+    MetricScheduleCreate,
+    RetentionPolicyRequest,
 )
 from netagent.security import (
     admin_token_configured,
@@ -2274,3 +2279,448 @@ def list_audit(
     _guard(request, authorization, x_admin_actor)
     items, total = db.list_audit(action=action, limit=limit, offset=offset)
     return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+# ---------------------------------------------------------------------------
+# Metric Engine & Monitoring Foundation
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/metrics/items",
+    tags=["مدیریت مدیر شبکه"],
+    summary="فهرست اقلام متریک ثبت‌شده در کاتالوگ پایش",
+    description="دریافت تعاریف متریک‌های فعال یا کل کاتالوگ با فیلتر اختیاری نوع منبع.",
+    responses=_responses(
+        "فهرست تعاریف متریک کاتالوگ.",
+        {"items": [{"key": "system.cpu.utilization", "name": "مصرف پردازنده", "data_type": "numeric", "unit": "percent"}], "total": 1},
+    ),
+)
+def list_metric_items(
+    request: Request,
+    enabled_only: bool = Query(False, description="فقط اقلام فعال"),
+    resource_type: str | None = Query(None, description="فیلتر نوع منبع نظیر host، interface، disk"),
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    _guard(request, authorization, x_admin_actor)
+    db, _ = _ctx(request)
+    metric_store = getattr(request.app.state, "metric_store", None)
+    if metric_store is None:
+        from netagent.services.metric_store import SqliteMetricStore
+        metric_store = SqliteMetricStore(db)
+    items = metric_store.list_items(enabled_only=enabled_only, resource_type=resource_type)
+    out = [
+        {
+            "key": i.key,
+            "name": i.name,
+            "description": i.description,
+            "data_type": i.data_type,
+            "unit": i.unit,
+            "collection_source": i.collection_source,
+            "interval_seconds": i.interval_seconds,
+            "enabled": i.enabled,
+            "resource_type": i.resource_type,
+            "metadata": i.metadata,
+            "created_at": i.created_at,
+            "updated_at": i.updated_at,
+        }
+        for i in items
+    ]
+    return {"items": out, "total": len(out)}
+
+
+@router.post(
+    "/metrics/items",
+    tags=["مدیریت مدیر شبکه"],
+    summary="ثبت یا به‌روزرسانی قلم متریک در کاتالوگ",
+    description="تعریف یک متریک جدید یا اصلاح دوره‌ی جمع‌آوری، وضعیت فعال و متادیتای یک متریک موجود.",
+    responses=_responses(
+        "مشخصات قلم متریک ثبت‌شده.",
+        {"key": "custom.app.latency", "name": "تاخیر برنامه", "data_type": "numeric", "unit": "ms"},
+    ),
+)
+def create_or_update_metric_item(
+    request: Request,
+    body: MetricItemDefinition,
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    _guard(request, authorization, x_admin_actor)
+    db, _ = _ctx(request)
+    metric_store = getattr(request.app.state, "metric_store", None)
+    if metric_store is None:
+        from netagent.services.metric_store import SqliteMetricStore
+        metric_store = SqliteMetricStore(db)
+    from netagent.services.metric_store import MetricItem
+    item = MetricItem(
+        key=body.key,
+        name=body.name,
+        description=body.description,
+        data_type=body.data_type,
+        unit=body.unit,
+        collection_source=body.collection_source,
+        interval_seconds=body.interval_seconds,
+        enabled=body.enabled,
+        resource_type=body.resource_type,
+        metadata=body.metadata,
+    )
+    try:
+        if metric_store.get_item(body.key) is None:
+            saved = metric_store.register_item(item)
+        else:
+            updates = body.model_dump(include=body.model_fields_set - {"key"})
+            saved = metric_store.update_item(body.key, **updates)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "key": saved.key,
+        "name": saved.name,
+        "description": saved.description,
+        "data_type": saved.data_type,
+        "unit": saved.unit,
+        "collection_source": saved.collection_source,
+        "interval_seconds": saved.interval_seconds,
+        "enabled": saved.enabled,
+        "resource_type": saved.resource_type,
+        "metadata": saved.metadata,
+        "created_at": saved.created_at,
+        "updated_at": saved.updated_at,
+    }
+
+
+@router.get(
+    "/metrics/series",
+    tags=["مدیریت مدیر شبکه"],
+    summary="فهرست سری‌های متریک شناسایی‌شده",
+    description="نمایش سری‌های مشخص به ازای هر عامل یا آدرس میزبان و منبع جزئی (کارت شبکه، دیسک، هسته پردازنده).",
+    responses=_responses(
+        "فهرست سری‌های متریک فعال.",
+        {"items": [{"id": 1, "metric_key": "system.cpu.utilization", "agent_id": "agt_1", "last_value_numeric": 23.5}], "total": 1},
+    ),
+)
+def list_metric_series(
+    request: Request,
+    agent_id: str | None = Query(None, description="فیلتر شناسه عامل"),
+    metric_key: str | None = Query(None, description="فیلتر کلید متریک"),
+    resource_type: str | None = Query(None, description="فیلتر نوع منبع"),
+    limit: int = Query(500, ge=1, le=2000, description="حداکثر تعداد ردیف"),
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    _guard(request, authorization, x_admin_actor)
+    db, _ = _ctx(request)
+    metric_store = getattr(request.app.state, "metric_store", None)
+    if metric_store is None:
+        from netagent.services.metric_store import SqliteMetricStore
+        metric_store = SqliteMetricStore(db)
+    items = metric_store.query_series(
+        agent_id=agent_id, metric_key=metric_key, resource_type=resource_type, limit=limit
+    )
+    return {"items": items, "total": len(items)}
+
+
+@router.get(
+    "/metrics/samples",
+    tags=["مدیریت مدیر شبکه"],
+    summary="پرس‌وجوی نمونه‌های تاریخی متریک",
+    description="استخراج مقادیر ثبت‌شده برای یک متریک، عامل یا منبع در بازه زمانی مشخص.",
+    responses=_responses(
+        "فهرست نمونه‌های متریک.",
+        {"items": [{"id": 1, "metric_key": "system.cpu.utilization", "ts_epoch": 1793594400.0, "value_numeric": 15.2}], "total": 1},
+    ),
+)
+def query_metric_samples(
+    request: Request,
+    metric_key: str | None = Query(None, description="فیلتر کلید متریک"),
+    agent_id: str | None = Query(None, description="فیلتر شناسه عامل"),
+    host_ip: str | None = Query(None, description="فیلتر آدرس IP"),
+    resource_name: str | None = Query(None, description="فیلتر نام منبع نظیر eth0"),
+    since_epoch: float | None = Query(None, description="از زمان epoch"),
+    until_epoch: float | None = Query(None, description="تا زمان epoch"),
+    limit: int = Query(500, ge=1, le=5000, description="حداکثر تعداد نمونه"),
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    _guard(request, authorization, x_admin_actor)
+    db, _ = _ctx(request)
+    metric_store = getattr(request.app.state, "metric_store", None)
+    if metric_store is None:
+        from netagent.services.metric_store import SqliteMetricStore
+        metric_store = SqliteMetricStore(db)
+    items = metric_store.query_samples(
+        metric_key=metric_key,
+        agent_id=agent_id,
+        host_ip=host_ip,
+        resource_name=resource_name,
+        since_epoch=since_epoch,
+        until_epoch=until_epoch,
+        limit=limit,
+    )
+    return {"items": items, "total": len(items)}
+
+
+@router.post(
+    "/metrics/samples",
+    tags=["مدیریت مدیر شبکه"],
+    summary="دریافت و ذخیره مستقیم دسته‌ای نمونه‌های متریک توسط مدیر یا آزمون‌ها",
+    description="ثبت نمونه‌های متریک اعتبارسنجی‌شده به‌صورت مستقیم از طرف جمع‌آورنده‌های سمت سرور یا پروب‌ها.",
+    responses=_responses(
+        "تأیید ذخیره‌سازی نمونه‌ها.",
+        {"stored": 2, "series_updated": 2, "server_time_epoch": 1793594400.0},
+    ),
+)
+def submit_admin_metric_samples(
+    request: Request,
+    body: MetricBatchSubmission,
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    _guard(request, authorization, x_admin_actor)
+    if body.delivery_id is not None:
+        raise HTTPException(status_code=422, detail="delivery_id در مسیر ارسال عامل پشتیبانی می‌شود.")
+    db, _ = _ctx(request)
+    metric_store = getattr(request.app.state, "metric_store", None)
+    if metric_store is None:
+        from netagent.services.metric_store import SqliteMetricStore
+        metric_store = SqliteMetricStore(db)
+    samples = []
+    for sample in body.samples:
+        values = sample.model_dump()
+        if "source" not in sample.model_fields_set:
+            values["source"] = "admin"
+        samples.append(values)
+    result = metric_store.ingest_samples(samples, default_source="admin")
+    return {
+        "stored": result.stored,
+        "series_updated": result.series_updated,
+        "errors": result.errors,
+        "server_time_epoch": time.time(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Monitoring Scheduler
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/monitoring/schedules",
+    tags=["مدیریت مدیر شبکه"],
+    summary="فهرست کارهای زمان‌بندی‌شده پایش دوره‌ای",
+    description="مشاهده برنامه‌های فعال پایش سرور، وضعیت آخرین اجرا و خطاهای احتمالی.",
+    responses=_responses(
+        "فهرست کارهای زمان‌بندی‌شده پایش.",
+        {"items": [{"id": "sch_1", "name": "پایش سرور", "target_type": "host", "interval_seconds": 60}], "total": 1},
+    ),
+)
+def list_monitoring_schedules(
+    request: Request,
+    enabled_only: bool = Query(False, description="فقط کارهای فعال"),
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    _guard(request, authorization, x_admin_actor)
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if scheduler is None:
+        return {"items": [], "total": 0}
+    items = scheduler.list_schedules(enabled_only=enabled_only)
+    return {"items": items, "total": len(items)}
+
+
+@router.post(
+    "/monitoring/schedules",
+    tags=["مدیریت مدیر شبکه"],
+    summary="ایجاد کار زمان‌بندی‌شده پایش دوره‌ای",
+    description="ثبت برنامه جدید پایش بر مبنای دوره تناوب برای میزبان‌ها، کارت‌های شبکه یا پروب‌های سرور.",
+    responses=_responses(
+        "مشخصات کار زمان‌بندی‌شده ایجادشده.",
+        {"id": "sch_1", "name": "پینگ دوره‌ای", "target_type": "server_icmp", "interval_seconds": 30},
+    ),
+)
+def create_monitoring_schedule(
+    request: Request,
+    body: MetricScheduleCreate,
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    actor = _guard(request, authorization, x_admin_actor)
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if scheduler is None:
+        raise HTTPException(status_code=503, detail="موتور زمان‌بندی پایش فعال نیست.")
+    try:
+        created = scheduler.create_schedule(
+            name=body.name, target_type=body.target_type, target_id=body.target_id,
+            metric_keys=body.metric_keys, interval_seconds=body.interval_seconds,
+            enabled=body.enabled,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    db, _ = _ctx(request)
+    db.record_audit(
+        actor=actor,
+        action="monitoring.schedule.create",
+        target=created["id"],
+        outcome="ok",
+        detail=json.dumps(created, ensure_ascii=False),
+    )
+    return created
+
+
+@router.post(
+    "/monitoring/schedules/{schedule_id}/run",
+    tags=["مدیریت مدیر شبکه"],
+    summary="اجرای فوری یک کار زمان‌بندی‌شده پایش",
+    description="ارسال فوری به JobManager با همان قفل جلوگیری از همپوشانی؛ پایان اجرا از وضعیت کار قابل پیگیری است.",
+    responses=_responses(
+        "نتیجه اجرای کار زمان‌بندی‌شده.",
+        {"dispatched": True, "schedule": {"id": "sch_1", "last_job_id": "job_1"}},
+        not_found="کار زمان‌بندی‌شده یافت نشد.",
+    ),
+)
+def run_monitoring_schedule_now(
+    request: Request,
+    schedule_id: str = Path(..., description="شناسه کار زمان‌بندی‌شده"),
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    actor = _guard(request, authorization, x_admin_actor)
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if scheduler is None:
+        raise HTTPException(status_code=503, detail="موتور زمان‌بندی پایش فعال نیست.")
+    sched = scheduler.get_schedule(schedule_id)
+    if not sched:
+        raise HTTPException(status_code=404, detail="کار زمان‌بندی‌شده یافت نشد.")
+    if not scheduler.run_schedule_now(schedule_id):
+        raise HTTPException(status_code=409, detail="کار غیرفعال، در حال اجرا یا صف اجرا پر است.")
+    updated = scheduler.get_schedule(schedule_id)
+    db, _ = _ctx(request)
+    db.record_audit(actor=actor, action="monitoring.schedule.run", target=schedule_id, outcome="queued")
+    return {"dispatched": True, "schedule": updated}
+
+
+@router.delete(
+    "/monitoring/schedules/{schedule_id}",
+    tags=["مدیریت مدیر شبکه"],
+    summary="حذف کار زمان‌بندی‌شده پایش",
+    description="حذف پایدار برنامه پایش دوره‌ای مشخص‌شده.",
+    responses=_responses(
+        "تأیید حذف.",
+        {"deleted": True, "schedule_id": "sch_1"},
+        not_found="کار زمان‌بندی‌شده یافت نشد.",
+    ),
+)
+def delete_monitoring_schedule(
+    request: Request,
+    schedule_id: str = Path(..., description="شناسه کار زمان‌بندی‌شده"),
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    actor = _guard(request, authorization, x_admin_actor)
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if scheduler is None:
+        raise HTTPException(status_code=503, detail="موتور زمان‌بندی پایش فعال نیست.")
+    ok = scheduler.delete_schedule(schedule_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="کار زمان‌بندی‌شده یافت نشد.")
+    db, _ = _ctx(request)
+    db.record_audit(
+        actor=actor,
+        action="monitoring.schedule.delete",
+        target=schedule_id,
+        outcome="ok",
+    )
+    return {"deleted": True, "schedule_id": schedule_id}
+
+
+# ---------------------------------------------------------------------------
+# Data Retention & Housekeeping
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/retention/preview",
+    tags=["مدیریت مدیر شبکه"],
+    summary="پیش‌نمایش امن پاک‌سازی داده‌ها (Dry Run)",
+    description=(
+        "محاسبه تعداد رکوردهای مشمول پاک‌سازی بدون هیچ‌گونه حذف واقعی. "
+        "هشدارهای امنیتی (alerts) و رخدادهای مرتبط به آن‌ها دائمی و غیرقابل حذف‌اند."
+    ),
+    responses=_responses(
+        "پیش‌نمایش رکوردهای مشمول حذف.",
+        {
+            "dry_run": True,
+            "preview_counts": {
+                "eligible_non_alert_events": 0,
+                "protected_alert_events": 15,
+                "eligible_metric_samples": 120,
+            },
+            "safety_guarantees": {"alerts_preserved": True},
+        },
+    ),
+)
+def retention_preview(
+    request: Request,
+    body: RetentionPolicyRequest,
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    _guard(request, authorization, x_admin_actor)
+    db, _ = _ctx(request)
+    from netagent.services.retention import RetentionManager, RetentionPolicy
+    mgr = getattr(request.app.state, "retention", None) or RetentionManager(db)
+    policy = RetentionPolicy(
+        keep_non_alert_events_days=body.keep_non_alert_events_days,
+        keep_metric_samples_days=body.keep_metric_samples_days,
+        keep_finished_background_jobs_days=body.keep_finished_background_jobs_days,
+        keep_ai_activity_records=body.keep_ai_activity_records,
+        batch_size=body.batch_size, max_batches=body.max_batches,
+        dry_run=True,
+        confirmed=False,
+    )
+    return mgr.preview(policy)
+
+
+@router.post(
+    "/retention/apply",
+    tags=["مدیریت مدیر شبکه"],
+    summary="اجرای مدیریت‌شده و محدود سیاست نگه‌داری داده‌ها (Housekeeping)",
+    description=(
+        "پاک‌سازی دسته‌ای و محدود داده‌های مجاز بر اساس سیاست تأییدشده. "
+        "نیازمند پارامتر صریح confirmed=true و dry_run=false است. "
+        "هشدارهای امنیتی، لاگ‌های حسابرسی و شواهد متصل به هشدارها هرگز حذف نمی‌شوند."
+    ),
+    responses=_responses(
+        "نتیجه اجرای پاک‌سازی و تعداد رکوردهای حذف‌شده.",
+        {
+            "dry_run": False,
+            "confirmed": True,
+            "deleted": {"non_alert_events": 0, "metric_samples": 40, "finished_jobs": 2},
+        },
+    ),
+)
+def retention_apply(
+    request: Request,
+    body: RetentionPolicyRequest,
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    actor = _guard(request, authorization, x_admin_actor)
+    if not body.confirmed or body.dry_run:
+        raise HTTPException(
+            status_code=400,
+            detail="برای اجرای پاک‌سازی واقعی، ارسال پارامتر confirmed=true و dry_run=false الزامی است.",
+        )
+    db, _ = _ctx(request)
+    from netagent.services.retention import RetentionManager, RetentionPolicy
+    mgr = getattr(request.app.state, "retention", None) or RetentionManager(db)
+    policy = RetentionPolicy(
+        keep_non_alert_events_days=body.keep_non_alert_events_days,
+        keep_metric_samples_days=body.keep_metric_samples_days,
+        keep_finished_background_jobs_days=body.keep_finished_background_jobs_days,
+        keep_ai_activity_records=body.keep_ai_activity_records,
+        batch_size=body.batch_size, max_batches=body.max_batches,
+        dry_run=False,
+        confirmed=True,
+    )
+    return mgr.execute(policy, actor=actor)

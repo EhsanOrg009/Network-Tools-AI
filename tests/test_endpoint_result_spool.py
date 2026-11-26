@@ -129,7 +129,8 @@ def test_long_task_keeps_control_heartbeat_and_bounded_worker_count(tmp_path, mo
         agent.poll_and_execute_task()
         assert agent.last_heartbeat > 0 and not finish.is_set()
         assert agent.client.request.call_args.args[1].endswith("control_only=true")
-        assert len(agent._workers) == agent.max_workers + 2
+        assert len(agent._workers) == agent.max_workers + 3
+        assert sum(worker.name == "endpoint-native-metrics" for worker in agent._workers) == 1
     finally:
         finish.set()
         agent.shutdown(timeout=3)

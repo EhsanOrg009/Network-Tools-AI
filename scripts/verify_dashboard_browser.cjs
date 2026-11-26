@@ -8,7 +8,9 @@ const assert = require("node:assert/strict");
 
 const base = "http://127.0.0.1:8765";
 let token;
-const artifacts = path.resolve("docs/dashboard/screenshots");
+const focusedPerformance = process.argv.includes("--performance");
+const output = path.resolve(process.env.DASHBOARD_QA_OUTPUT_DIR || "docs/dashboard");
+const artifacts = path.join(output, "screenshots");
 fs.mkdirSync(artifacts, { recursive: true });
 const results = [];
 const errors = [];
@@ -21,9 +23,9 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 async function readyFixture() {
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
-    const state = fs.readFileSync("/tmp/netagent-dashboard-qa-state", "utf8").trim();
-    const candidate = fs.readFileSync(path.join(state, "token"), "utf8").trim();
     try {
+      const state = fs.readFileSync("/tmp/netagent-dashboard-qa-state", "utf8").trim();
+      const candidate = fs.readFileSync(path.join(state, "token"), "utf8").trim();
       const response = await fetch(base + "/api/dashboard/v1/healthz", { headers: { Authorization: "Bearer " + candidate }, signal: AbortSignal.timeout(2000) });
       if (response.ok) { token = candidate; return; }
     } catch { /* The isolated fixture may still be starting. */ }
@@ -61,6 +63,7 @@ async function navigate(route) {
   assert.equal(await evaluate("document.body.innerText.includes('اطلاعات در دسترس نیست')"), false, route + " shows an API error");
 }
 async function screenshot(name) {
+  if (focusedPerformance && !name.startsWith("performance-")) return;
   const png = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
   fs.writeFileSync(path.join(artifacts, name + ".png"), Buffer.from(png.data, "base64"));
 }
@@ -71,6 +74,95 @@ async function api(route, method = "GET", body) {
 }
 async function viewport(width, height) {
   await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 760 });
+}
+
+async function verifyPerformance() {
+  await api("/__qa__/performance", "POST", {});
+  const passed = [];
+  const record = (scenario) => passed.push({ scenario, passed: true });
+  async function open(agent) {
+    await navigate("/dashboard/agents/" + agent);
+    const tab = "Array.from(document.querySelectorAll('.tab')).find(b => b.textContent === 'عملکرد')";
+    await until("!!(" + tab + ")");
+    await evaluate(tab + ".click()");
+    await until(`!!document.querySelector('table[aria-label="سلامت جمع‌آورنده‌ها"]')`);
+  }
+  async function select(label, value) {
+    await evaluate(`(() => { const el = Array.from(document.querySelectorAll('.performance label')).find(l => l.firstChild.textContent === ${JSON.stringify(label)}).querySelector('select'); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await until("!document.querySelector('.performance .skeleton') && !document.querySelector('.performance [role=alert]')");
+  }
+  const theme = () => evaluate("document.querySelector('button[aria-label=\"تغییر پوسته\"]').click()");
+  const cpu = 'svg[aria-label="تاریخچهٔ مصرف پردازنده"]';
+  const net = 'svg[aria-label="نرخ دریافت و ارسال رابط"]';
+  const graph = (selector) => `document.querySelector(${JSON.stringify(selector)})`;
+  await open("agt_qa_2");
+  await until("document.querySelectorAll('.performance svg[role=img]').length === 4");
+  assert.equal(await evaluate("document.querySelector('.performance').closest('[dir=rtl]') !== null"), true);
+  const tableRows = (name) => evaluate(`Array.from(document.querySelector('table[aria-label="${name}"]').tBodies[0].rows).map(r => r.innerText)`);
+  assert.deepEqual((await tableRows("فضای فایل‌سیستم‌ها")).map(r => r.includes("/srv")), [false, true]);
+  assert.equal((await tableRows("ورودی و خروجی دیسک")).length, 2);
+  const interfaces = await tableRows("هویت و وضعیت رابط‌های شبکه");
+  assert.ok(interfaces.some(r => r.includes("wg0") && r.includes("192.0.2.3")));
+  assert.ok(interfaces.some(r => r.includes("eth0") && r.includes("192.0.2.2")));
+  assert.ok((await tableRows("سرویس‌های پیکربندی‌شده")).some(r => r.includes("chronyd") && r.includes("هنوز جمع‌آوری نشده")));
+  assert.ok((await tableRows("سلامت جمع‌آورنده‌ها")).some(r => r.includes("دسترسی کافی نیست")));
+  record("Agent Detail opens Performance in RTL with four history plots, CPU, RAM/swap, two mounts, disks, independent interfaces, configured services and collector health");
+  assert.ok(await evaluate("document.querySelector('.perf-summary').innerText.includes('پیکربندی نشده')"));
+  assert.ok(await evaluate("document.querySelector('.perf-charts').innerText.includes('دادهٔ قدیمی')"));
+  assert.ok(interfaces.find(r => r.includes("wg0")).includes("—"));
+  record("Unconfigured swap, stale CPU load, unknown link speed, sensor permission failure and unobserved service are visible");
+  await screenshot("performance-dark");
+  const firstTick = () => evaluate(graph(cpu) + ".querySelector(':scope > text').textContent");
+  const before = await firstTick();
+  await select("بازهٔ تاریخچه", "6");
+  await until(graph(cpu) + "?.querySelector(':scope > text')?.textContent !== " + JSON.stringify(before) + " && !!" + graph(cpu));
+  assert.ok(requests.some(r => r.url.includes("/agt_qa_2/performance?hours=6&points=240")));
+  record("Switching from one to six hours changes the requested window and the time axis");
+  await select("رابط نمودار و شمارنده‌ها", "if:wg0");
+  await until(graph(net) + "?.innerHTML.includes('۳ KiB/s')");
+  await select("دیسک نمودار", "disk:sdb");
+  await until("document.querySelector('svg[aria-label=\"نرخ خواندن و نوشتن دیسک\"]')?.innerHTML.includes('۱۶ KiB/s')");
+  assert.ok(requests.some(r => new URL(r.url).searchParams.get("interface_resource") === "if:wg0" && new URL(r.url).searchParams.get("disk_resource") === "disk:sdb"));
+  record("Stable resource selectors load the matching VPN and second disk rates");
+  await theme();
+  await until("document.documentElement.dataset.theme === 'light'");
+  assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth + 1"));
+  await evaluate(`document.querySelector('table[aria-label="هویت و وضعیت رابط‌های شبکه"]').closest('.card').scrollIntoView(); window.scrollBy(0, -72)`);
+  await screenshot("performance-light");
+  await theme();
+  for (const width of [768, 390, 320]) {
+    await viewport(width, 844);
+    await until(`Math.abs(${graph(cpu)}.viewBox.baseVal.width - ${graph(cpu)}.clientWidth) < 2`);
+    assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), "Performance overflow at " + width);
+    assert.ok(await evaluate(`parseFloat(getComputedStyle(${graph(cpu)}.querySelector('text')).fontSize) * ${graph(cpu)}.getScreenCTM().a >= 9`), "Readable chart ticks at " + width);
+    if (width === 390) {
+      await evaluate("document.querySelector('.perf-charts').scrollIntoView(); window.scrollBy(0, -64)");
+      await screenshot("performance-mobile");
+    }
+  }
+  record("Dark and light themes render, and tablet, phone and 320px widths keep resource tables within the viewport");
+  await viewport(1440, 1000);
+  await open("agt_qa_3");
+  await until("document.querySelector('.perf-notice')?.innerText.includes('عامل آفلاین')");
+  assert.equal(await evaluate(graph(cpu) + " === null"), true);
+  await select("بازهٔ تاریخچه", "6");
+  await until("!!" + graph(cpu) + " && !!" + graph(net));
+  assert.ok(await evaluate("!!document.querySelector('.perf-notice time[datetime]')"));
+  record("Offline endpoint retains its last sample time, an empty recent window and older CPU/interface history");
+  await open("agt_qa_1");
+  await until("document.querySelector('.perf-notice')?.innerText.includes('هنوز نمونه')");
+  assert.equal(await evaluate("document.querySelectorAll('.performance svg[role=img]').length"), 0);
+  record("Agent without telemetry shows never collected and empty graphs");
+  assert.deepEqual(errors, []);
+  assert.equal(requests.filter(r => r.method === "POST").length, 0);
+  record("Read-only navigation produces zero console/runtime or HTTP errors and zero POSTs");
+  fs.writeFileSync(path.join(output, "performance-verification.json"), JSON.stringify({
+    timestamp: new Date().toISOString(), browser: (await send("Browser.getVersion")).product,
+    environment: "local fixture, synthetic MetricStore observations, real FastAPI and Chrome CDP",
+    entry_asset: await evaluate("new URL(document.querySelector('script[type=module][src]').src).pathname"),
+    results: passed, errors,
+  }, null, 2) + "\n");
+  results.push(...passed);
 }
 
 (async () => {
@@ -94,11 +186,17 @@ async function viewport(width, height) {
       errors.push(message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text);
     } else if (message.method === "Log.entryAdded" && message.params.entry.level === "error") {
       errors.push(message.params.entry.text);
+    } else if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") {
+      errors.push(message.params.args.map(arg => arg.value ?? arg.description).join(" "));
+    } else if (message.method === "Network.responseReceived") {
+      const response = message.params.response;
+      if (response.url.startsWith(base + "/api/") && response.status >= 400) errors.push(response.status + " " + response.url);
     } else if (message.method === "Network.requestWillBeSent") {
       requests.push({ method: message.params.request.method, url: message.params.request.url });
     }
   });
   await send("Runtime.enable"); await send("Page.enable"); await send("Network.enable"); await send("Log.enable");
+  await send("Network.setCacheDisabled", { cacheDisabled: true });
   if (inspect) {
     console.log(await evaluate("({url: location.pathname, text: document.body.innerText.slice(0, 1500)})"));
     socket.close();
@@ -107,7 +205,7 @@ async function viewport(width, height) {
   await send("Page.bringToFront");
   await viewport(1440, 1000);
   const bootstrap = await send("Page.addScriptToEvaluateOnNewDocument", { source: "localStorage.clear(); localStorage.setItem('netagent.theme', 'dark')" });
-  await send("Page.navigate", { url: base + "/dashboard/security" });
+  await send("Page.navigate", { url: base + (focusedPerformance ? "/dashboard/agents" : "/dashboard/security") });
   await until("!!document.querySelector('#admin-token')");
   await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: bootstrap.identifier });
   assert.equal(await evaluate("document.documentElement.dataset.theme"), "dark");
@@ -115,6 +213,13 @@ async function viewport(width, height) {
   await evaluate(`(() => { const input = document.querySelector('#admin-token'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(token)}); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   await pause(100);
   await evaluate("document.querySelector('.login-form button[type=submit]').click()");
+  if (focusedPerformance) {
+    await until("!!document.querySelector('.page-heading h1')");
+    await verifyPerformance();
+    console.log(JSON.stringify({ passed: results.length, errors }));
+    socket.close();
+    return;
+  }
   await until("!!document.querySelector('[role=switch]') && !document.querySelector('[role=switch]').disabled");
   assert.equal(await evaluate("document.documentElement.dir"), "rtl");
   let summary = await api("/api/admin/v1/security-ai");
@@ -123,6 +228,8 @@ async function viewport(width, height) {
   assert.equal(requests.filter((r) => r.method === "POST").length, 0);
   results.push({ scenario: "login and opening Security preserve default OFF and create zero jobs", passed: true });
   await screenshot("security-dark");
+  await verifyPerformance();
+  await navigate("/dashboard/security");
 
   await evaluate("document.querySelector('.quick-trigger').click()");
   await until("!!document.querySelector('dialog[open] .quick-search')");
@@ -311,7 +418,7 @@ async function viewport(width, height) {
   await until("!!document.querySelector('#admin-token')");
   results.push({ scenario: "logout returns to the login screen", passed: true });
   assert.deepEqual(errors, [], "browser runtime or resource errors");
-  fs.writeFileSync(path.resolve("docs/dashboard/browser-verification.json"), JSON.stringify({ timestamp: new Date().toISOString(), browser: (await send("Browser.getVersion")).product, environment: "isolated synthetic evidence/model, real FastAPI and browser", results, errors }, null, 2) + "\n");
+  fs.writeFileSync(path.join(output, "browser-verification.json"), JSON.stringify({ timestamp: new Date().toISOString(), browser: (await send("Browser.getVersion")).product, environment: "isolated synthetic evidence/model, real FastAPI and browser", results, errors }, null, 2) + "\n");
   console.log(JSON.stringify({ passed: results.length, runtimeErrors: errors.length, screenshots: artifacts }));
   socket.close();
 })().catch((error) => { console.error(error.message); if (socket) socket.close(); process.exitCode = 1; });

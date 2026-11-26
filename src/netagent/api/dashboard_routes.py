@@ -13,7 +13,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Header, HTTPException, Path as ApiPath, Query, Request
 from fastapi.responses import JSONResponse
 
 from netagent.api.admin_routes import _ctx, _guard
@@ -244,3 +244,52 @@ def event_stats(
     _guard(request, authorization, x_admin_actor)
     db, settings = _ctx(request)
     return db.get_event_observability_stats(max_attempts=settings.ai_analysis_max_attempts)
+
+
+@router.get(
+    "/agents/{agent_id}/performance",
+    summary="پایش عملکرد سیستم و رابط‌های یک عامل",
+    description=(
+        "نمای فقط‌خواندنی آخرین متریک‌ها، سلامت جمع‌آورنده‌ها و تاریخچهٔ CPU، RAM/Swap، "
+        "دیسک و رابط شبکه از MetricStore موجود. بازه حداکثر هفت روز و تعداد نقاط محدود است؛ "
+        "نرخ‌ها از شمارنده‌های معتبر و زمان monotonic محاسبه می‌شوند. دادهٔ ناموجود NULL می‌ماند."
+    ),
+    responses={
+        **_responses("وضعیت عملکرد و تاریخچهٔ محدود عامل.", {
+            "agent_id": "agent-example", "agent_status": "active", "freshness": "fresh",
+            "last_collected_at": "2026-11-25T08:00:00+00:00",
+            "summary": {"cpu_utilization_percent": 35.5, "memory_used_percent": 60, "swap_used_percent": None},
+            "summary_metrics": {"cpu_utilization_percent": {"value_numeric": 35.5, "status": "available", "unit": "percent"}},
+            "cpu": {"cores": [], "history": []}, "memory": {"history": []},
+            "filesystems": [], "disks": [], "interfaces": [], "configured_services": [], "services": [], "sensors": [],
+            "collector_statuses": {}, "truncated": False,
+        }),
+        404: {"description": "عامل ثبت‌شده پیدا نشد.", "content": {"application/json": {"examples": {
+            "default": {"value": {"detail": "عامل پیدا نشد."}}}}}},
+    },
+)
+def agent_performance(
+    request: Request,
+    agent_id: str = ApiPath(..., min_length=1, max_length=128, description="شناسهٔ عامل ثبت‌شده برای پایش عملکرد."),
+    hours: int = Query(24, ge=1, le=168, description="بازهٔ تاریخچه بر حسب ساعت؛ حداکثر ۱۶۸ ساعت."),
+    points: int = Query(240, ge=2, le=1000, description="حداکثر نقاط هر تاریخچه؛ آخرین مشاهده در هر بازهٔ زمانی."),
+    include_history: bool = Query(True, description="برای تازه‌سازی فقط مقادیر جاری، false بفرستید."),
+    interface_resource: str | None = Query(None, min_length=1, max_length=256, description="شناسهٔ رابط همین عامل برای نمودار؛ پیش‌فرض اولین رابط موجود."),
+    disk_resource: str | None = Query(None, min_length=1, max_length=256, description="شناسهٔ دیسک همین عامل برای نمودار؛ پیش‌فرض اولین دیسک موجود."),
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>."),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر."),
+) -> dict[str, Any]:
+    _guard(request, authorization, x_admin_actor)
+    db, settings = _ctx(request)
+    from netagent.services.metric_store import SqliteMetricStore
+    from netagent.services.telemetry import build_agent_telemetry_bundle
+    store = getattr(request.app.state, "metric_store", None) or SqliteMetricStore(db)
+    try:
+        result = build_agent_telemetry_bundle(db, store, settings, agent_id, hours=hours, points=points,
+                                             include_history=include_history,
+                                             interface_resource=interface_resource, disk_resource=disk_resource)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="عامل پیدا نشد.")
+    return result

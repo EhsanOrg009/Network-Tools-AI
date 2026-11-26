@@ -1,0 +1,41 @@
+{
+  "timestamp": "2026-11-26T14:46:52.968Z",
+  "browser": "Chrome/157.0.8103.78",
+  "environment": "local fixture, synthetic MetricStore observations, real FastAPI and Chrome CDP",
+  "entry_asset": "/dashboard/assets/index-BFtMoixZ.js",
+  "results": [
+    {
+      "scenario": "Agent Detail opens Performance in RTL with four history plots, CPU, RAM/swap, two mounts, disks, independent interfaces, configured services and collector health",
+      "passed": true
+    },
+    {
+      "scenario": "Unconfigured swap, stale CPU load, unknown link speed, sensor permission failure and unobserved service are visible",
+      "passed": true
+    },
+    {
+      "scenario": "Switching from one to six hours changes the requested window and the time axis",
+      "passed": true
+    },
+    {
+      "scenario": "Stable resource selectors load the matching VPN and second disk rates",
+      "passed": true
+    },
+    {
+      "scenario": "Dark and light themes render, and tablet, phone and 320px widths keep resource tables within the viewport",
+      "passed": true
+    },
+    {
+      "scenario": "Offline endpoint retains its last sample time, an empty recent window and older CPU/interface history",
+      "passed": true
+    },
+    {
+      "scenario": "Agent without telemetry shows never collected and empty graphs",
+      "passed": true
+    },
+    {
+      "scenario": "Read-only navigation produces zero console/runtime or HTTP errors and zero POSTs",
+      "passed": true
+    }
+  ],
+  "errors": []
+}

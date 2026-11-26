@@ -15,6 +15,7 @@ import { useToast } from "../components/toast";
 import RemoteConsole from "../components/RemoteConsole";
 import TrafficMonitor from "../components/TrafficMonitor";
 import ScreenCapture from "../components/ScreenCapture";
+import EndpointPerformance from "../components/EndpointPerformance";
 import { usePolling } from "../lib/polling";
 
 const TASK_TYPE_FA: Record<string, string> = {
@@ -47,7 +48,7 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
   const [tasks, setTasks] = useState<TaskRow[] | null>(null);
   const [audit, setAudit] = useState<AuditRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<"system" | "network" | "activity" | "diagnostics" | "console" | "traffic" | "manage">("system");
+  const [tab, setTab] = useState<"system" | "performance" | "network" | "activity" | "diagnostics" | "console" | "traffic" | "manage">("system");
   const [refreshKey, setRefresh] = useState(0);
   const [revokeOpen, setRevokeOpen] = useState(false);
   const [busyTask, setBusyTask] = useState<string | null>(null);
@@ -91,7 +92,7 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
     }
   }
 
-  if (error) {
+  if (error && (!bundle || tab !== "performance")) {
     return (
       <div className="card">
         <ErrorState message={error} onRetry={() => setRefresh((k) => k + 1)} />
@@ -155,14 +156,19 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
       {/* tabs */}
       <div className="tabs">
         {([
-          ["system", "سیستم"], ["network", "شبکه"], ["activity", "فعالیت‌ها"],
+          ["system", "سیستم"], ["performance", "عملکرد"], ["network", "شبکه"], ["activity", "فعالیت‌ها"],
           ["diagnostics", "عیب‌یابی"], ["traffic", "ترافیک"], ["console", "کنسول پایتون"], ["manage", "مدیریت"],
         ] as const).map(([k, label]) => (
-          <button key={k} className={`tab${tab === k ? " active" : ""}`} onClick={() => setTab(k)}>
+          <button key={k} className={`tab${tab === k ? " active" : ""}`} aria-pressed={tab === k} onClick={() => setTab(k)}>
             {label}
           </button>
         ))}
       </div>
+
+      {tab === "performance" && <>
+        {error && <p role="alert">تازه‌سازی اطلاعات عامل ناموفق بود. {error}</p>}
+        <EndpointPerformance agent={a} inventory={ifaces} />
+      </>}
 
       {tab === "system" && (
         <div className="grid-half">

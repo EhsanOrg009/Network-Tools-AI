@@ -139,3 +139,5 @@ Write transactions reserve `BEGIN IMMEDIATE` before reading state to update, pre
 ```
 
 Run `npm test` and `npm run build` in `dashboard/`. In a fresh checkout, build the dashboard before the full Python suite because an existing security-policy test reads the built SPA route. Pytest discovery is scoped to this project's `tests/`, excluding unrelated projects under the ignored `data/codex-work/` workspace. Default tests use temporary databases, fake provider responses, and mocked probes; live Ollama tests retain their existing explicit opt-in skips. No real network scans or live model dependency are required.
+
+The subsequent endpoint phase adds the native collectors, per-resource bounds, performance tab and bucketed histories. [Advanced endpoint monitoring](endpoint-monitoring.md)

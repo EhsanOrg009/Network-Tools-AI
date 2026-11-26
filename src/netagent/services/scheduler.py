@@ -68,6 +68,38 @@ class MonitoringScheduler:
         with self._lock:
             self._handlers[target_type] = handler
 
+    def endpoint_policy(self, agent_id: str | None = None) -> dict[str, Any]:
+        """Project existing Metric Item configuration into the agent's due loop.
+
+        Native push observations need no server probe job or second schedule
+        table. One OS snapshot serves related due items, while each item keeps
+        its configured cadence and disabled items are excluded.
+        """
+        from netagent.services.endpoint_catalog import ENDPOINT_ITEMS, configured_services
+
+        operating_system = None
+        if agent_id:
+            agent = self.db.get_agent(agent_id)
+            family = str((agent or {}).get("platform") or "").lower()
+            if "linux" in family:
+                operating_system = "linux"
+            elif "win" in family:
+                operating_system = "windows"
+        items, intervals = [], {}
+        for item in self.metric_store.list_items(enabled_only=True):
+            definition = ENDPOINT_ITEMS.get(item.key)
+            if definition is None or item.collection_source != "agent_push":
+                continue
+            if operating_system and operating_system not in definition["metadata"]["os"]:
+                continue
+            interval = max(5, min(86400, item.interval_seconds))
+            items.append({"key": item.key, "interval_seconds": interval})
+            category = definition["metadata"]["category"]
+            if category != "collector":
+                intervals[category] = min(intervals.get(category, interval), interval)
+        return {"metric_items": items, "metric_intervals": intervals,
+                "monitored_services": configured_services(getattr(self.settings, "agent_monitored_services", ""))}
+
     # -- CRUD for durable schedules --------------------------------------------
 
     def _validate_schedule(self, target_type: str, target_id: str, metric_keys: list[str], interval: int) -> None:

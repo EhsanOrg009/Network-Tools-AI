@@ -20,7 +20,7 @@ import ipaddress
 import shutil
 from pathlib import Path
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -153,6 +153,16 @@ class Settings(BaseSettings):
     agent_inventory_history_limit: int = Field(default=20, ge=1, le=100)
     agent_metrics_enabled: bool = True
     agent_metrics_interval_seconds: int = Field(default=60, ge=5, le=86400)
+    agent_monitored_services: str = ""
+    agent_metric_max_series: int = Field(default=8192, ge=128, le=32768)
+    agent_metric_max_resources: int = Field(default=1024, ge=16, le=4096)
+
+    @field_validator("agent_monitored_services")
+    @classmethod
+    def validate_monitored_service_allowlist(cls, value):
+        from netagent.services.endpoint_catalog import configured_services
+        return ",".join(configured_services(value))
+
     metric_max_payload_bytes: int = Field(default=256 * 1024, ge=4096, le=4 * 1024 * 1024)
     agent_task_default_ttl_seconds: int = Field(default=600, ge=10, le=86400)
     agent_task_default_timeout_seconds: int = Field(default=120, ge=5, le=3600)

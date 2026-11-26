@@ -71,6 +71,7 @@ EXPECTED_ENDPOINTS = {
     ("GET", "/api/dashboard/v1/healthz"),
     ("GET", "/api/dashboard/v1/settings"),
     ("GET", "/api/dashboard/v1/event-stats"),
+    ("GET", "/api/dashboard/v1/agents/{agent_id}/performance"),
     ("POST", "/api/admin/v1/tasks"),
     ("GET", "/api/admin/v1/tasks"),
     ("GET", "/api/admin/v1/tasks/{task_id}"),

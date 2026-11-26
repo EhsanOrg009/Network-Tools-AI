@@ -4,7 +4,7 @@
  */
 
 import type { ReactNode } from "react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { faNum, fmtDayShort } from "../lib/format";
 
 export const CHART_COLORS = {
@@ -53,57 +53,106 @@ export function BarList({ items, color = CHART_COLORS.accent, formatValue = faNu
 }
 
 /** Interactive chronological trend: straight lines retain actual measured values. */
-export function TrendChart({ data, series }: {
-  data: { date: string; [k: string]: number | string }[];
-  series: { key: string; label: string; color: string }[];
+export function TrendChart({ data, series, ariaLabel = "روند روزانهٔ رویدادها، هشدارها و عملیات مدیر", labelFormatter = fmtDayShort, valueFormatter = faNum, timeWindow, tickFormatter, upperBound }: {
+  data: { date: string; [k: string]: number | string | null }[];
+  series: { key: string; label: string; color: string; maxGapMs?: number }[];
+  ariaLabel?: string;
+  labelFormatter?: (value: string) => string;
+  valueFormatter?: (value: number) => string;
+  timeWindow?: { start: number; end: number };
+  tickFormatter?: (iso: string) => string;
+  upperBound?: number;
 }) {
   const [hidden, setHidden] = useState<string[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
+  const container = useRef<HTMLDivElement>(null);
+  const [plotWidth, setPlotWidth] = useState(680);
+  const responsive = !!timeWindow && data.length > 0;
+  useLayoutEffect(() => {
+    const node = container.current;
+    if (!responsive || !node || typeof ResizeObserver === "undefined") return;
+    const measure = () => { if (node.clientWidth > 0) setPlotWidth(node.clientWidth); };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [responsive]);
   if (!data.length) return <div className="state-block small">داده‌ای برای نمودار موجود نیست</div>;
-  const W = 680, H = 224, left = 18, right = 54, top = 18, bottom = 38;
+  const numeric = (value: unknown): number | null => {
+    if (value == null || value === "" || (typeof value !== "number" && typeof value !== "string")) return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  };
+  const W = responsive ? plotWidth : 680, H = W < 420 ? 180 : 224;
+  const left = 18, right = W < 420 ? 64 : 80, top = 18, bottom = 38;
   const innerW = W - left - right, innerH = H - top - bottom;
   const visible = series.filter((s) => !hidden.includes(s.key));
-  const rawMax = Math.max(1, ...data.flatMap((d) => visible.map((s) => Number(d[s.key]))));
+  const rawMax = Math.max(1, ...data.flatMap((d) => visible.map((s) => numeric(d[s.key]) ?? 0)));
   const magnitude = 10 ** Math.floor(Math.log10(rawMax));
   const step = Math.max(1, Math.ceil(rawMax / magnitude / 4) * magnitude);
-  const max = Math.ceil(rawMax / step) * step;
-  const x = (i: number) => left + innerW * i / Math.max(1, data.length - 1);
+  const max = upperBound ?? Math.ceil(rawMax / step) * step;
+  const times = data.map((row) => new Date(row.date).getTime());
+  const timed = times.every(Number.isFinite) && times[times.length - 1] > times[0];
+  const start = timeWindow?.start ?? times[0], end = timeWindow?.end ?? times[times.length - 1];
+  const x = (i: number) => left + innerW * (timeWindow || timed ? (times[i] - start) / (end - start) : i / Math.max(1, data.length - 1));
   const y = (v: number) => top + innerH - v / max * innerH;
   const index = Math.min(selected ?? data.length - 1, data.length - 1);
   const focus = data[index];
-  return <div>
-    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", direction: "ltr", display: "block" }}
-      role="img" aria-label="روند روزانهٔ رویدادها، هشدارها و عملیات مدیر">
+  const format = (value: unknown) => { const number = numeric(value); return number == null ? "—" : valueFormatter(number); };
+  const ticks = W < 300 ? [0, 1] : W < 520 ? [0, 0.5, 1] : [0, 0.25, 0.5, 0.75, 1];
+  return <div ref={container}>
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", direction: "ltr", display: "block" }} role="img" aria-label={ariaLabel}>
       {[0, 1, 2, 3, 4].map((i) => {
         const value = max * i / 4;
         return <g key={i}><line x1={left} x2={W - right} y1={y(value)} y2={y(value)} stroke="var(--grid-line)" strokeDasharray="3 5" />
-          <text x={W - right + 10} y={y(value) + 4} fill="var(--text-3)" fontSize="10">{faNum(Math.round(value))}</text></g>;
+          <text x={W - right + 10} y={y(value) + 4} fill="var(--text-3)" fontSize="10">{valueFormatter(value)}</text></g>;
       })}
       {visible.map((s) => {
-        const path = data.map((d, i) => `${i === 0 ? "M" : "L"} ${x(i)} ${y(Number(d[s.key]))}`).join(" ");
+        const segments: { index: number; value: number }[][] = [];
+        let segment: { index: number; value: number }[] = [];
+        data.forEach((row, position) => {
+          const value = numeric(row[s.key]);
+          if (value == null || (s.maxGapMs != null && times[position] - times[position - 1] > s.maxGapMs)) {
+            if (segment.length) segments.push(segment);
+            segment = [];
+          }
+          if (value != null) segment.push({ index: position, value });
+        });
+        if (segment.length) segments.push(segment);
+        const focusedValue = numeric(focus[s.key]);
         return <g key={s.key}>
-          <path d={`${path} L ${x(data.length - 1)} ${y(0)} L ${x(0)} ${y(0)} Z`} fill={s.color} fillOpacity="0.05" />
-          <path d={path} fill="none" stroke={s.color} strokeWidth="2.3" strokeLinejoin="round" />
-          <circle cx={x(index)} cy={y(Number(focus[s.key]))} r="4" fill="var(--bg-card)" stroke={s.color} strokeWidth="2" />
+          {segments.map((points, segmentIndex) => {
+            const path = points.map((point, i) => `${i ? "L" : "M"} ${x(point.index)} ${y(point.value)}`).join(" ");
+            return <g key={segmentIndex}>
+              <path d={`${path} L ${x(points[points.length - 1].index)} ${y(0)} L ${x(points[0].index)} ${y(0)} Z`} fill={s.color} fillOpacity="0.05" />
+              <path d={points.length === 1 ? path + " h0" : path} fill="none" stroke={s.color} strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
+            </g>;
+          })}
+          {focusedValue != null && <circle cx={x(index)} cy={y(focusedValue)} r="4" fill="var(--bg-card)" stroke={s.color} strokeWidth="2" />}
         </g>;
       })}
-      {data.map((d, i) => <g key={d.date} tabIndex={0} role="button" aria-label={`${fmtDayShort(String(d.date))}: ${series.map((s) => s.label + " " + faNum(Number(d[s.key]))).join("، ")}`}
+      {timeWindow && ticks.map((fraction) => <text key={fraction}
+        x={left + innerW * fraction} y={H - 12} textAnchor={fraction === 0 ? "start" : fraction === 1 ? "end" : "middle"}
+        fontSize="11" fill="var(--text-3)">{(tickFormatter ?? labelFormatter)(new Date(start + (end - start) * fraction).toISOString())}</text>)}
+      {data.map((row, i) => <g key={`${row.date}-${i}`} tabIndex={i === index ? 0 : -1} role="button"
+        aria-label={`${labelFormatter(row.date)}: ${series.map((s) => s.label + " " + format(row[s.key])).join("، ")}`}
         onFocus={() => setSelected(i)} onMouseEnter={() => setSelected(i)} onClick={() => setSelected(i)}
         onKeyDown={(e) => {
-          if (e.key === "ArrowRight") setSelected(Math.min(data.length - 1, index + 1));
-          if (e.key === "ArrowLeft") setSelected(Math.max(0, index - 1));
+          if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+          e.preventDefault();
+          const next = e.key === "ArrowRight" ? e.currentTarget.nextElementSibling : e.currentTarget.previousElementSibling;
+          if (next?.getAttribute("role") === "button") (next as SVGElement).focus();
         }}>
         <rect x={x(i) - innerW / Math.max(2, data.length) / 2} y={top} width={innerW / Math.max(1, data.length)} height={innerH} fill="transparent" />
-        <text x={x(i)} y={H - 12} textAnchor="middle" fontSize="10" fill={i === index ? "var(--text-1)" : "var(--text-3)"}>{fmtDayShort(String(d.date))}</text>
+        {!timeWindow && (i === index || i === 0 || i === data.length - 1 || i % Math.max(1, Math.ceil(data.length / 6)) === 0) &&
+          <text x={x(i)} y={H - 12} textAnchor="middle" fontSize="10" fill={i === index ? "var(--text-1)" : "var(--text-3)"}>{labelFormatter(row.date)}</text>}
       </g>)}
     </svg>
     <div className="chart-legend" style={{ marginTop: 12, alignItems: "center" }}>
-      <span className="small muted">{fmtDayShort(String(focus.date))}</span>
-      {series.map((s) => <button type="button" key={s.key} className="btn ghost sm"
-        aria-pressed={!hidden.includes(s.key)} title="نمایش یا پنهان‌کردن این سری"
-        style={{ opacity: hidden.includes(s.key) ? 0.5 : 1 }}
-        onClick={() => setHidden((h) => h.includes(s.key) ? h.filter((k) => k !== s.key) : [...h, s.key])}>
-        <span className="swatch" style={{ background: s.color }} />{s.label}<b>{faNum(Number(focus[s.key]))}</b>
+      <span className="small muted">{labelFormatter(focus.date)}</span>
+      {series.map((s) => <button type="button" key={s.key} className="btn ghost sm" aria-pressed={!hidden.includes(s.key)} title="نمایش یا پنهان‌کردن این سری"
+        style={{ opacity: hidden.includes(s.key) ? 0.5 : 1 }} onClick={() => setHidden((h) => h.includes(s.key) ? h.filter((k) => k !== s.key) : [...h, s.key])}>
+        <span className="swatch" style={{ background: s.color }} />{s.label}<b>{format(focus[s.key])}</b>
       </button>)}
     </div>
   </div>;

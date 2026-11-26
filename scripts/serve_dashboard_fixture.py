@@ -75,8 +75,70 @@ for i, platform in enumerate(["Windows", "Linux", "Linux", "macOS"], 1):
     db.record_network_observations(aid, [{"interface": "eth0", "cidr": "192.0.2.0/24", "classification": "private", "connected": True}])
     if i == 3:
         with db.transaction():
-            db._conn.execute("UPDATE endpoint_agents SET last_heartbeat_epoch=? WHERE id=?", ((now - timedelta(hours=2)).timestamp(), aid))
+            last = now - timedelta(hours=2)
+            db._conn.execute("UPDATE endpoint_agents SET last_heartbeat_at=?, last_heartbeat_epoch=? WHERE id=?",
+                             (last.isoformat(), last.timestamp(), aid))
     db.upsert_host(f"192.0.2.{i + 10}", hostname=hostname)
+
+# Deterministic observations relative to fixture startup, through the real MetricStore.
+def seed_performance(agent_id, anchor, lag):
+    run = str(int(anchor.timestamp() * 1_000_000))
+    db.store_inventory(agent_id, {"os_name": "Linux", "monitored_services": ["sshd", "chronyd"],
+        "interfaces": [{"name": name, "ifindex": index, "ipv4": [f"192.0.2.{index}"], "ipv6": [],
+                        "classification": kind, "mac": f"02:00:00:00:00:{index:02x}"}
+                       for name, index, kind in [("eth0", 2, "ethernet"), ("wg0", 3, "vpn")]]})
+    store = app.state.metric_store
+    for step, offset in enumerate([-7200, -7170, *range(-600, 0, 30), -2]):
+        epoch = anchor.timestamp() + offset - lag
+        samples = []
+
+        def add(key, value, kind="host", identifier="", **metadata):
+            meta = {"os": "linux", "collection_status": "available", **metadata}
+            samples.append({"metric_key": key, "resource_type": kind, "resource_name": identifier,
+                            "ts_epoch": epoch, "metadata": meta,
+                            "value_text" if isinstance(value, str) else "value_numeric": value})
+
+        cpu = [22, 28, 47, 38, 63, 51, 36, 42][step % 8]
+        ram = [51, 54, 60, 58, 55, 53][step % 6]
+        add("system.cpu.utilization", cpu)
+        add("system.cpu.logical_cores", 2)
+        add("system.cpu.iowait_percent", 3)
+        add("system.cpu.load", 0.75)
+        if step == 0:
+            add("system.cpu.load15", 0.5)  # A stale individual gauge on the online agent.
+        for core in range(2):
+            add("system.cpu.core.utilization_percent", cpu + 2 * core, "cpu", f"cpu{core}")
+        for key, value in {"total": 16 * 2**30, "used_bytes": (16 * 2**30 * ram) // 100,
+                           "available": 16 * 2**30 - (16 * 2**30 * ram) // 100, "used_percent": ram}.items():
+            add("system.memory." + key, value)
+        for key in ("total_bytes", "used_bytes", "free_bytes", "used_percent"):
+            add("system.swap." + key, None if key == "used_percent" else 0, collection_status="not_configured")
+        for index, (device, mount, used) in enumerate([("sda", "/", 56), ("sdb", "/srv", 93)], 1):
+            for field, value in {"total_bytes": 100 * 2**30, "used_bytes": used * 2**30,
+                                 "available_bytes": (100-used) * 2**30, "used_percent": used}.items():
+                add("system.disk.filesystem." + field, value, "filesystem", f"fs:{index:024x}",
+                    display_name=mount, device="/dev/" + device, fstype="ext4")
+            for field, rate in [("read_bytes", 8192), ("write_bytes", 4096), ("read_ops_total", 8), ("write_ops_total", 4)]:
+                add("system.disk.io." + field, (10000 + offset) * rate * index, "disk", f"disk:{device}",
+                    display_name=device, counter_epoch=run, monotonic_seconds=10000 + offset)
+        for index, name in enumerate(["eth0", "wg0"], 2):
+            identity = {"display_name": name, "ifindex": index}
+            for field, rate in [("rx_bytes", 1024), ("tx_bytes", 512), ("rx_packets", 6), ("tx_packets", 4),
+                                ("rx_errors_total", 0), ("tx_errors_total", 0), ("rx_dropped_total", 1), ("tx_dropped_total", 0)]:
+                add("network.interface." + field, (10000 + offset) * rate * index, "interface", f"if:{name}",
+                    **identity, counter_epoch=run, monotonic_seconds=10000 + offset)
+            for field in ("admin_state", "oper_state"):
+                add("network.interface." + field, "up", "interface", f"if:{name}", **identity)
+            if name == "eth0":
+                add("network.interface.link_speed_bps", 1_000_000_000, "interface", f"if:{name}", **identity, link_speed_reliable=True)
+        add("system.service.status", "RUNNING", "service", "sshd")
+        for category in ("cpu", "memory", "filesystem", "disk_io", "network", "service"):
+            add("system.collector.status", "available", "collector", category)
+        add("system.collector.status", "permission_denied", "collector", "sensor", collection_status="permission_denied",
+            reason="fixture sensor access denied")
+        add("system.collector.status", "not_configured", "collector", "swap", collection_status="not_configured")
+        store.ingest_agent_delivery(samples, agent_id=agent_id, delivery_id=f"fixture-{run}-{step}",
+                                    allowed_services=["sshd", "chronyd"])
 
 db.create_enrollment_request(request_id="enr_qa", identity_key_hash=hash_secret(secrets.token_urlsafe(32)),
                              hostname="new-office-endpoint", platform={"os_family": "Windows", "arch": "x86_64"},
@@ -104,6 +166,16 @@ app.router.lifespan_context = qa_lifespan
 # Fixture-only ingestion endpoint for checking ON/OFF against a running worker.
 from fastapi import Depends
 from netagent.api.admin_routes import admin_access
+
+
+@app.post("/__qa__/performance", dependencies=[Depends(admin_access)])
+def prepare_performance():
+    anchor = datetime.now(timezone.utc)
+    db.agent_heartbeat("agt_qa_1", claimed_ips=["192.0.2.11"])
+    db.agent_heartbeat("agt_qa_2", claimed_ips=["192.0.2.12"])
+    seed_performance("agt_qa_2", anchor, 0)
+    seed_performance("agt_qa_3", anchor, 2 * 3600)
+    return {"ready": True}
 
 
 @app.post("/__qa__/event", dependencies=[Depends(admin_access)])

@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import Any, Protocol, Sequence
 
 from netagent.database import Database
+from netagent.services.endpoint_catalog import ENDPOINT_ITEMS, RESOURCE_LIMITS, CATEGORIES, COLLECTOR_STATES, SERVICE_IDENTIFIER
 
 log = logging.getLogger("netagent.metrics")
 
@@ -90,6 +91,78 @@ def _parse_ts(ts: str | None = None, epoch: float | None = None) -> tuple[str, f
     return _now_utc()
 
 
+def counter_rates(samples: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One counter derivation contract, with explicit gaps and exact uint64 deltas.
+
+    Current agents supply monotonic observation time plus a counter epoch.
+    Older samples without either field use their UTC elapsed time and are
+    labelled legacy. NULLs, resets, restarts and duplicate timestamps cannot
+    accidentally expose an earlier rate as the current observation.
+    """
+    ordered = {}
+    for sample in samples:
+        try:
+            epoch = _finite_number(sample.get("ts_epoch"), "ts_epoch")
+            identifier = int(sample.get("id") or 0)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if epoch not in ordered or identifier >= int(ordered[epoch].get("id") or 0):
+            ordered[epoch] = sample
+    previous = None
+    result = []
+    for epoch, sample in sorted(ordered.items()):
+        metadata = sample.get("metadata") or {}
+        value = sample.get("value_numeric")
+        exact = metadata.get("counter_value_decimal")
+        try:
+            if exact is not None:
+                if not isinstance(exact, str) or not re.fullmatch(r"\d{1,20}", exact):
+                    raise ValueError("invalid exact counter")
+                number = int(exact)
+                if number > 2**64-1:
+                    raise ValueError("counter outside uint64")
+            else:
+                number = _finite_number(value, "counter")
+            if value is None or number < 0 or metadata.get("collection_status", "available") not in {"available", "not_configured"}:
+                raise ValueError("unavailable counter")
+        except (ValueError, TypeError, OverflowError):
+            number = None
+        point = {"ts": sample.get("ts"), "ts_epoch": epoch, "rate_per_sec": None, "reason": "first_sample", "time_basis": None}
+        advance_baseline = True
+        if number is None:
+            point["reason"] = "unavailable"
+            previous = None
+        elif previous is not None:
+            prev_epoch, prev_number, prev_meta = previous
+            current_clock, previous_clock = metadata.get("monotonic_seconds"), prev_meta.get("monotonic_seconds")
+            current_generation, previous_generation = metadata.get("counter_epoch"), prev_meta.get("counter_epoch")
+            dt = None
+            if current_clock is None and previous_clock is None and current_generation is None and previous_generation is None:
+                dt, point["time_basis"] = epoch - prev_epoch, "legacy_utc"
+            elif current_generation != previous_generation or current_generation is None:
+                point["reason"] = "counter_epoch_changed"
+            else:
+                try:
+                    dt = _finite_number(current_clock, "monotonic_seconds") - _finite_number(previous_clock, "monotonic_seconds")
+                    point["time_basis"] = "monotonic"
+                except (ValueError, TypeError):
+                    point["reason"] = "missing_clock"
+            delta = number - prev_number
+            if delta < 0:
+                point["reason"] = "counter_reset"
+            elif dt is not None and dt > 0:
+                rate = delta / dt
+                if math.isfinite(rate):
+                    point.update(rate_per_sec=rate, reason=None, delta=delta, dt=dt)
+            elif dt is not None:
+                point["reason"] = "invalid_elapsed_time"
+                advance_baseline = False
+        if number is not None and advance_baseline:
+            previous = (epoch, number, metadata)
+        result.append(point)
+    return result
+
+
 @dataclass
 class MetricItem:
     key: str
@@ -119,6 +192,8 @@ class MetricSeries:
     last_epoch: float | None = None
     last_value_numeric: float | None = None
     last_value_text: str | None = None
+    last_success_epoch: float | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -162,7 +237,13 @@ class MetricStore(Protocol):
     def ingest_agent_delivery(
         self, samples: Sequence[dict[str, Any]], *, agent_id: str,
         delivery_id: str | None = None,
+        max_series: int = 8192, max_resources: int = 1024,
+        allowed_services: Sequence[str] | None = None,
     ) -> dict[str, Any]: ...
+    def query_history(self, *, metric_key: str, agent_id: str, resource_name: str,
+                      since_epoch: float, until_epoch: float, points: int = 240) -> list[dict[str, Any]]: ...
+    def query_counter_rates(self, *, metric_key: str, agent_id: str, resource_name: str,
+                            since_epoch: float, until_epoch: float, points: int = 240) -> list[dict[str, Any]]: ...
     def get_or_create_series(
         self,
         metric_key: str,
@@ -370,6 +451,8 @@ class SqliteMetricStore:
                     last_epoch=float(row["last_epoch"]) if row["last_epoch"] is not None else None,
                     last_value_numeric=row["last_value_numeric"],
                     last_value_text=row["last_value_text"],
+                    last_success_epoch=row["last_success_epoch"],
+                    metadata=json.loads(row["last_metadata_json"]) if row["last_metadata_json"] else {},
                 )
 
             # Ensure item exists in catalog; auto-register fallback if not yet defined
@@ -490,7 +573,11 @@ class SqliteMetricStore:
                     if not definition.enabled:
                         raise ValueError("metric item is disabled")
                     val_num, val_txt = self._typed_value(definition, item_input)
-                    meta_json = _metadata_json(item_input.metadata)
+                    metadata = dict(item_input.metadata)
+                    raw_value = item_input.value_numeric if item_input.value_numeric is not None else item_input.value
+                    if definition.data_type == "counter" and isinstance(raw_value, int) and not isinstance(raw_value, bool) and raw_value > 2**53:
+                        metadata.setdefault("counter_value_decimal", str(raw_value))
+                    meta_json = _metadata_json(metadata)
                     source = item_input.source or default_source
                     if not isinstance(source, str) or not 1 <= len(source) <= 64:
                         raise ValueError("invalid sample source")
@@ -522,12 +609,15 @@ class SqliteMetricStore:
                             """
                             UPDATE metric_series
                             SET last_seen_at = ?, last_epoch = ?,
-                                last_value_numeric = ?, last_value_text = ?
+                                last_value_numeric = ?, last_value_text = ?, last_metadata_json = ?
                             WHERE id = ?
                               AND (last_epoch IS NULL OR last_epoch <= ?)
                             """,
-                            (ts_str, ts_epoch, val_num, val_txt, series.id, ts_epoch),
+                            (ts_str, ts_epoch, val_num, val_txt, meta_json, series.id, ts_epoch),
                         )
+                        if (val_num is not None or val_txt is not None) and metadata.get("collection_status", "available") in {"available", "not_configured"}:
+                            self.db._conn.execute("UPDATE metric_series SET last_success_epoch=? WHERE id=? AND (last_success_epoch IS NULL OR last_success_epoch<=?)",
+                                                  (ts_epoch, series.id, ts_epoch))
                     series_cache[cache_key] = series
                     if updated.rowcount:
                         updated_series.add(series.id)
@@ -543,6 +633,8 @@ class SqliteMetricStore:
     def ingest_agent_delivery(
         self, samples: Sequence[dict[str, Any]], *, agent_id: str,
         delivery_id: str | None = None,
+        max_series: int = 8192, max_resources: int = 1024,
+        allowed_services: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Bind telemetry to its credential and acknowledge a batch atomically.
 
@@ -551,26 +643,50 @@ class SqliteMetricStore:
         """
         bound = [{**sample, "agent_id": agent_id, "host_ip": None, "source": "agent"}
                  for sample in samples]
-        if delivery_id is None:
-            return self.ingest_samples(bound, default_agent_id=agent_id).to_dict()
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", delivery_id):
+        if delivery_id is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", delivery_id):
             raise ValueError("invalid delivery_id")
         digest = hashlib.sha256(json.dumps(
             bound, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
-        ).encode("utf-8")).hexdigest()
+        ).encode("utf-8")).hexdigest() if delivery_id is not None else None
         duplicate = False
         with self.db.transaction():
             receipt = self.db._conn.execute(
                 "SELECT payload_sha256, result_json FROM metric_delivery_receipts "
                 "WHERE agent_id = ? AND delivery_id = ?", (agent_id, delivery_id),
-            ).fetchone()
+            ).fetchone() if delivery_id is not None else None
             if receipt:
                 if receipt["payload_sha256"] != digest:
                     raise MetricDeliveryConflict("delivery_id was already used with different samples")
                 outcome = json.loads(receipt["result_json"])
                 duplicate = True
             else:
-                result = self.ingest_samples(bound, default_agent_id=agent_id)
+                errors = []
+                validated = []
+                agent = self.db.get_agent(agent_id) or {}
+                windows_services = "win" in str(agent.get("platform") or "").lower()
+                allowed = {name.lower() if windows_services else name for name in allowed_services} if allowed_services is not None else None
+                for index, sample in enumerate(bound):
+                    try:
+                        if windows_services and sample.get("resource_type") == "service":
+                            sample = {**sample, "resource_name": sample.get("resource_name", "").lower()}
+                        self._validate_agent_sample(sample)
+                        if sample.get("resource_type") == "service" and allowed_services is not None:
+                            name = sample.get("resource_name", "")
+                            if name not in allowed:
+                                previous = self.db._conn.execute("SELECT 1 FROM metric_series WHERE agent_id=? AND resource_type='service' AND resource_name=? LIMIT 1", (agent_id, name)).fetchone()
+                                metadata = sample.get("metadata") or {}
+                                if not previous or metadata.get("resource_active") is not False or sample.get("value_text") not in {None, "UNAVAILABLE"} or sample.get("value_numeric") is not None:
+                                    raise ValueError("service is outside the configured allowlist")
+                        validated.append(sample)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        errors.append(f"sample[{index}]: {exc}")
+                if errors and delivery_id is not None:
+                    raise MetricBatchRejected(errors)
+                self._validate_agent_cardinality(agent_id, validated, max_series, max_resources)
+                result = self.ingest_samples(validated, default_agent_id=agent_id)
+                result.errors = errors + result.errors
+                if delivery_id is None:
+                    return result.to_dict()
                 if result.errors:
                     raise MetricBatchRejected(result.errors)
                 outcome = {"stored": result.stored, "series_updated": result.series_updated, "errors": []}
@@ -582,6 +698,93 @@ class SqliteMetricStore:
         return {**outcome, "duplicate": duplicate, "server_time_epoch": time.time(),
                 "ack": {"status": "stored", "agent_id": agent_id, "delivery_id": delivery_id}}
 
+    def _validate_agent_sample(self, sample: dict[str, Any]) -> None:
+        key = sample.get("metric_key")
+        _validate_key(key)
+        item = self.get_item(key)
+        if item is None:
+            raise ValueError("unregistered metric key")
+        if not item.enabled or item.collection_source != "agent_push":
+            raise ValueError("metric is not enabled for agent telemetry")
+        native = ENDPOINT_ITEMS.get(key)
+        if native and (item.unit, item.data_type, item.resource_type) != (native["unit"], native["data_type"], native["resource_type"]):
+            raise ValueError("metric definition is incompatible with its native collector")
+        resource_type, name = sample.get("resource_type", "host"), sample.get("resource_name", "")
+        if resource_type != item.resource_type:
+            raise ValueError("resource type does not match the metric definition")
+        if not isinstance(name, str) or name != name.strip() or any(ord(c) < 32 or ord(c) == 127 for c in name):
+            raise ValueError("invalid normalized resource identity")
+        if resource_type == "host":
+            if name:
+                raise ValueError("host metrics require an empty resource name")
+        elif not name or len(name) > 256 or name in {".", ".."}:
+            raise ValueError("a resource-specific metric requires a bounded identity")
+        if resource_type in {"interface", "disk", "cpu", "service", "sensor", "collector"} and ("/" in name or "\\" in name):
+            raise ValueError("invalid resource identity")
+        if resource_type == "service" and not SERVICE_IDENTIFIER.fullmatch(name):
+            raise ValueError("invalid service identity")
+        if resource_type == "cpu" and (not re.fullmatch(r"cpu\d{1,4}", name) or name != "cpu" + str(int(name[3:]))):
+            raise ValueError("invalid CPU core identity")
+        if resource_type == "collector" and name not in CATEGORIES:
+            raise ValueError("unknown collector category")
+        if resource_type == "filesystem" and not (re.fullmatch(r"fs:[a-f0-9]{24}", name) or
+            (name.startswith("/") and all(part not in {".", ".."} for part in name.split("/"))) or re.fullmatch(r"[A-Z]:", name)):
+            raise ValueError("invalid filesystem identity")
+        _, epoch = _parse_ts(sample.get("timestamp"), sample.get("ts_epoch"))
+        if epoch > time.time() + 300:
+            raise ValueError("sample timestamp is too far in the future")
+        value, text = self._typed_value(item, MetricSampleInput(**sample))
+        rules = {**(item.metadata.get("validation") or {}), **ENDPOINT_ITEMS.get(key, {}).get("metadata", {}).get("validation", {})}
+        if value is not None:
+            comparison = value
+            exact_counter = (sample.get("metadata") or {}).get("counter_value_decimal")
+            if item.data_type == "counter" and isinstance(exact_counter, str) and re.fullmatch(r"\d{1,20}", exact_counter):
+                comparison = int(exact_counter)
+            if comparison < rules.get("min", -math.inf) or comparison > rules.get("max", math.inf):
+                raise ValueError("metric value outside its valid range")
+            if (item.data_type == "counter" or rules.get("integer")) and not value.is_integer():
+                raise ValueError("metric requires an integer measurement")
+        if text is not None and "states" in rules and text not in rules["states"]:
+            raise ValueError("invalid metric state")
+        metadata = sample.get("metadata") or {}
+        _metadata_json(metadata)
+        if "collection_status" in metadata and metadata["collection_status"] not in COLLECTOR_STATES:
+            raise ValueError("invalid collection status")
+        if value is not None and metadata.get("collection_status") in {"unavailable", "unsupported", "permission_denied", "error"}:
+            raise ValueError("unavailable measurements cannot carry a numeric value")
+        if "resource_active" in metadata and not isinstance(metadata["resource_active"], bool):
+            raise ValueError("resource_active must be a boolean")
+        if "link_speed_reliable" in metadata and not isinstance(metadata["link_speed_reliable"], bool):
+            raise ValueError("link_speed_reliable must be a boolean")
+        if "monotonic_seconds" in metadata and _finite_number(metadata["monotonic_seconds"], "monotonic_seconds") < 0:
+            raise ValueError("negative monotonic observation time")
+        if "counter_epoch" in metadata and (not isinstance(metadata["counter_epoch"], str) or not re.fullmatch(r"[A-Za-z0-9_:.-]{1,128}", metadata["counter_epoch"])):
+            raise ValueError("invalid counter epoch")
+        if "counter_value_decimal" in metadata:
+            exact = metadata["counter_value_decimal"]
+            if item.data_type != "counter" or not isinstance(exact, str) or not re.fullmatch(r"\d{1,20}", exact) or int(exact) > 2**64-1 or value != float(int(exact)):
+                raise ValueError("invalid exact counter metadata")
+
+    def _validate_agent_cardinality(self, agent_id, samples, max_series, max_resources):
+        new_series = {(s["metric_key"], s.get("resource_type", "host"), s.get("resource_name", "")) for s in samples}
+        new_resources = {(s[1], s[2]) for s in new_series if s[1] != "host"}
+        series_count = self.db._conn.execute("SELECT COUNT(*) FROM metric_series WHERE agent_id=?", (agent_id,)).fetchone()[0]
+        missing_series = sum(not self.db._conn.execute("SELECT 1 FROM metric_series WHERE metric_key=? AND COALESCE(agent_id,'')=? "
+            "AND COALESCE(host_ip,'')='' AND resource_type=? AND resource_name=? LIMIT 1", (key, agent_id, kind, name)).fetchone()
+            for key, kind, name in new_series)
+        if missing_series and series_count + missing_series > max_series:
+            raise MetricBatchRejected(["agent metric series limit exceeded"])
+        counts = dict(self.db._conn.execute("SELECT resource_type,COUNT(*) FROM (SELECT resource_type,resource_name FROM metric_series "
+            "WHERE agent_id=? AND resource_type<>'host' GROUP BY resource_type,resource_name) GROUP BY resource_type", (agent_id,)).fetchall())
+        missing_resources = {(kind, name) for kind, name in new_resources if not self.db._conn.execute(
+            "SELECT 1 FROM metric_series WHERE agent_id=? AND resource_type=? AND resource_name=? LIMIT 1", (agent_id, kind, name)).fetchone()}
+        if missing_resources and sum(counts.values()) + len(missing_resources) > max_resources:
+            raise MetricBatchRejected(["agent metric resource limit exceeded"])
+        for category, limit in RESOURCE_LIMITS.items():
+            added = sum(kind == category for kind, name in missing_resources)
+            if added and counts.get(category, 0) + added > limit:
+                raise MetricBatchRejected([f"agent {category} resource limit exceeded"])
+
     def query_samples(
         self,
         metric_key: str | None = None,
@@ -591,6 +794,8 @@ class SqliteMetricStore:
         since_epoch: float | None = None,
         until_epoch: float | None = None,
         limit: int = 500,
+        *,
+        native_resource_type: str | None = None,
     ) -> list[dict[str, Any]]:
         query = """
             SELECT s.id, s.series_id, s.ts, s.ts_epoch, s.value_numeric,
@@ -611,6 +816,9 @@ class SqliteMetricStore:
         if host_ip:
             query += " AND ms.host_ip = ?"
             params.append(host_ip)
+        if native_resource_type is not None:
+            query += " AND ms.host_ip IS NULL AND ms.resource_type = ?"
+            params.append(native_resource_type)
         if resource_name is not None:
             query += " AND ms.resource_name = ?"
             params.append(resource_name)
@@ -655,7 +863,7 @@ class SqliteMetricStore:
         limit: int = 500,
     ) -> list[dict[str, Any]]:
         query = """
-            SELECT ms.*, mi.name AS metric_name, mi.unit, mi.data_type
+            SELECT ms.*, mi.name AS metric_name, mi.unit, mi.data_type, mi.interval_seconds
             FROM metric_series ms
             LEFT JOIN metric_items mi ON ms.metric_key = mi.key
             WHERE 1=1
@@ -672,9 +880,54 @@ class SqliteMetricStore:
             params.append(resource_type)
 
         query += " ORDER BY ms.last_epoch DESC LIMIT ?"
-        params.append(max(1, min(int(limit), 2000)))
+        params.append(max(1, min(int(limit), 10000)))
 
         with self.db._lock:
             rows = self.db._conn.execute(query, params).fetchall()
 
-        return [dict(r) for r in rows]
+        return [{**dict(r), "metadata": json.loads(r["last_metadata_json"]) if r["last_metadata_json"] else {}} for r in rows]
+
+    def query_history(self, *, metric_key: str, agent_id: str, resource_name: str,
+                      since_epoch: float, until_epoch: float, points: int = 240) -> list[dict[str, Any]]:
+        """Last actual observation per time bucket across a maximum seven days.
+
+        Values are not interpolated and unavailable observations remain NULL.
+        The series/time index bounds the scan and the number of returned rows.
+        """
+        start = _finite_number(since_epoch, "since_epoch")
+        end = _finite_number(until_epoch, "until_epoch")
+        if not 0 <= end - start <= 168 * 3600:
+            raise ValueError("history range must be ordered and no longer than seven days")
+        count = max(2, min(1000, int(points)))
+        width = max(0.001, (end - start) / (count - 1))
+        with self.db._lock:
+            rows = self.db._conn.execute("""SELECT * FROM (
+                SELECT s.id,s.series_id,s.ts,s.ts_epoch,s.value_numeric,s.value_text,s.metadata_json,
+                    ROW_NUMBER() OVER (PARTITION BY CAST((s.ts_epoch-?)/? AS INTEGER)
+                                       ORDER BY s.ts_epoch DESC,s.id DESC) AS position
+                FROM metric_samples s WHERE s.series_id IN (
+                    SELECT ms.id FROM metric_series ms JOIN metric_items mi
+                    ON mi.key=ms.metric_key AND mi.resource_type=ms.resource_type
+                    WHERE ms.metric_key=? AND ms.agent_id=? AND ms.host_ip IS NULL AND ms.resource_name=?)
+                AND s.ts_epoch>=? AND s.ts_epoch<=?)
+                WHERE position=1 ORDER BY ts_epoch ASC LIMIT ?""",
+                (start, width, metric_key, agent_id, resource_name, start, end, count)).fetchall()
+        return [{"id": r["id"], "series_id": r["series_id"], "ts": r["ts"], "ts_epoch": r["ts_epoch"],
+                 "value_numeric": r["value_numeric"], "value_text": r["value_text"],
+                 "metadata": json.loads(r["metadata_json"]) if r["metadata_json"] else {}} for r in rows]
+
+    def query_counter_rates(self, *, metric_key: str, agent_id: str, resource_name: str,
+                            since_epoch: float, until_epoch: float, points: int = 240) -> list[dict[str, Any]]:
+        item = self.get_item(metric_key)
+        if item is None or item.data_type != "counter":
+            raise ValueError("rate derivation requires a registered counter")
+        if not 0 <= until_epoch - since_epoch <= 168 * 3600:
+            raise ValueError("rate range must be ordered and no longer than seven days")
+        if points <= 2:
+            observations = self.query_samples(metric_key=metric_key, agent_id=agent_id, resource_name=resource_name,
+                                              since_epoch=since_epoch, until_epoch=until_epoch, limit=2,
+                                              native_resource_type=item.resource_type)
+        else:
+            observations = self.query_history(metric_key=metric_key, agent_id=agent_id, resource_name=resource_name,
+                                               since_epoch=since_epoch, until_epoch=until_epoch, points=points)
+        return counter_rates(observations)

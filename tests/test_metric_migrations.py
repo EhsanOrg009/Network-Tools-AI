@@ -34,12 +34,14 @@ def legacy_database(tmp_path):
                 last_seen_at TEXT NOT NULL, last_epoch REAL NOT NULL,
                 last_value_numeric REAL, last_value_text TEXT
             );
-            INSERT INTO metric_series_old SELECT * FROM metric_series;
+            INSERT INTO metric_series_old SELECT id,metric_key,agent_id,host_ip,resource_type,resource_name,
+                first_seen_at,last_seen_at,last_epoch,last_value_numeric,last_value_text FROM metric_series;
             DROP TABLE metric_series;
             ALTER TABLE metric_series_old RENAME TO metric_series;
             UPDATE sqlite_sequence SET seq=90 WHERE name='metric_series';
             UPDATE metric_series SET last_epoch=300, last_value_numeric=NULL;
             DELETE FROM meta WHERE key='migration:006_metric_series_integrity';
+            DELETE FROM meta WHERE key='migration:013_endpoint_metric_observations';
         """)
     return path
 
@@ -135,10 +137,12 @@ def test_fk_rebuild_preserves_accepted_null_cache_after_sample_retention(tmp_pat
                 agent_id TEXT, host_ip TEXT, resource_type TEXT NOT NULL DEFAULT 'host', resource_name TEXT NOT NULL DEFAULT '',
                 first_seen_at TEXT NOT NULL,last_seen_at TEXT NOT NULL,last_epoch REAL,last_value_numeric REAL,last_value_text TEXT
             );
-            INSERT INTO metric_series_without_fk SELECT * FROM metric_series;
+            INSERT INTO metric_series_without_fk SELECT id,metric_key,agent_id,host_ip,resource_type,resource_name,
+                first_seen_at,last_seen_at,last_epoch,last_value_numeric,last_value_text FROM metric_series;
             DROP TABLE metric_series;
             ALTER TABLE metric_series_without_fk RENAME TO metric_series;
             DELETE FROM meta WHERE key='migration:010_metric_latest_sample_repair';
+            DELETE FROM meta WHERE key='migration:013_endpoint_metric_observations';
         """)
     reopened = Database(path)
     try:

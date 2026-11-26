@@ -55,6 +55,8 @@ export interface InventoryData {
 
 export interface NetworkInterface {
   name: string;
+  ifindex?: number | null;
+  interface_guid?: string | null;
   display_name?: string;
   type?: string;
   classification?: string | null;

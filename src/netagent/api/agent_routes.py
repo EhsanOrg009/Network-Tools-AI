@@ -218,6 +218,7 @@ def heartbeat(
         time.time() - _iso_to_epoch(latest.get("collected_at")) >
         settings.agent_inventory_interval_seconds
     )
+    metric_policy = request.app.state.scheduler.endpoint_policy(agent["id"])
     return {
         "accepted": True,
         "agent_status": agent_public_view(db.get_agent(agent["id"]) or {}, settings)["status"],
@@ -230,6 +231,7 @@ def heartbeat(
         "max_task_result_bytes": settings.agent_max_task_result_bytes,
         "task_signing_protocol": 2,
         "control_only_polling": True,
+        **metric_policy,
     }
 
 
@@ -545,10 +547,17 @@ def submit_metrics(
         metric_store = SqliteMetricStore(db)
 
     from netagent.services.metric_store import MetricBatchRejected, MetricDeliveryConflict
+    from netagent.services.endpoint_catalog import configured_services
+    inventory = (db.get_latest_inventory(agent["id"]) or {}).get("inventory") or {}
+    allowed_services = list(dict.fromkeys(configured_services(getattr(settings, "agent_monitored_services", "")) +
+                                         configured_services(inventory.get("monitored_services", []))))
     try:
         return metric_store.ingest_agent_delivery(
             [sample.model_dump() for sample in body.samples],
             agent_id=agent["id"], delivery_id=body.delivery_id,
+            max_series=getattr(settings, "agent_metric_max_series", 8192),
+            max_resources=getattr(settings, "agent_metric_max_resources", 1024),
+            allowed_services=allowed_services,
         )
     except MetricDeliveryConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

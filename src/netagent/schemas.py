@@ -249,6 +249,8 @@ class InterfaceObservation(BaseModel):
     name: str = Field(description="نام رابط مثل eth0 یا Ethernet 2 (بدون فرض نام خاص).")
     status: str | None = Field(default=None, description="وضعیت رابط: up یا down یا unknown.")
     mac: str | None = Field(default=None, description="آدرس MAC رابط در صورت وجود.")
+    ifindex: int | None = Field(default=None, ge=1, le=2**32-1, description="شناسه عددی رابط در سیستم‌عامل؛ مستقل از آدرس IP.")
+    interface_guid: str | None = Field(default=None, max_length=64, description="شناسه رابط Windows، در صورت ارائهٔ سیستم‌عامل.")
     ipv4: list[str] = Field(default_factory=list, description="آدرس‌های IPv4 با پیشوند مثل 192.168.1.10/24.")
     ipv6: list[str] = Field(default_factory=list, description="آدرس‌های IPv6 با پیشوند.")
     connected_networks: list[str] = Field(
@@ -326,6 +328,13 @@ class InventoryRequest(BaseModel):
         default=None, description="آمار اختیاری (حافظه و …)؛ در نبود دسترسی خالی می‌ماند."
     )
     errors: list[str] = Field(default_factory=list, description="خطاهای غیرمهلک جمع‌آوری.")
+    monitored_services: list[str] = Field(default_factory=list, max_length=32, description="allowlist صریح محلی سرویس‌ها برای پایش خواندنی.")
+
+    @field_validator("monitored_services")
+    @classmethod
+    def validate_monitored_services(cls, value):
+        from netagent.services.endpoint_catalog import configured_services
+        return configured_services(value)
 
 
 class SimpleAck(BaseModel):

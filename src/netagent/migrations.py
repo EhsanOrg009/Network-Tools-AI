@@ -306,6 +306,72 @@ MIGRATIONS["010_metric_latest_sample_repair"] = _metric_series_integrity
 
 MIGRATIONS["011_housekeeping_evidence_index"] = "CREATE INDEX IF NOT EXISTS idx_alerts_flow ON alerts(flow_id);"
 
+MIGRATIONS["012_advanced_endpoint_monitoring"] = """
+    INSERT OR IGNORE INTO metric_items(
+        key, name, description, data_type, unit, collection_source,
+        interval_seconds, enabled, resource_type, metadata_json, created_at, updated_at
+    )
+    VALUES
+    ('system.cpu.core.utilization_percent', 'مصرف هسته پردازنده', 'درصد استفاده از هر هسته منطقی پردازنده', 'numeric', 'percent', 'agent_push', 15, 1, 'cpu', '{"os":["linux","windows"],"category":"cpu"}', datetime('now'), datetime('now')),
+    ('system.cpu.load5', 'میانگین بار ۵ دقیقه‌ای', 'میانگین بار پردازشی سیستم در ۵ دقیقه اخیر (لینوکس)', 'numeric', 'load', 'agent_push', 15, 1, 'host', '{"os":["linux"],"category":"cpu"}', datetime('now'), datetime('now')),
+    ('system.cpu.load15', 'میانگین بار ۱۵ دقیقه‌ای', 'میانگین بار پردازشی سیستم در ۱۵ دقیقه اخیر (لینوکس)', 'numeric', 'load', 'agent_push', 15, 1, 'host', '{"os":["linux"],"category":"cpu"}', datetime('now'), datetime('now')),
+    ('system.cpu.logical_cores', 'تعداد هسته‌های منطقی', 'تعداد هسته‌های منطقی پردازنده', 'numeric', 'count', 'agent_push', 60, 1, 'host', '{"os":["linux","windows"],"category":"cpu"}', datetime('now'), datetime('now')),
+    ('system.cpu.idle_percent', 'درصد بیکاری پردازنده', 'درصد زمان بیکاری پردازنده از تفاضل شمارنده‌ها', 'numeric', 'percent', 'agent_push', 15, 1, 'host', '{"os":["linux","windows"],"category":"cpu"}', datetime('now'), datetime('now')),
+    ('system.cpu.iowait_percent', 'درصد انتظار I/O پردازنده', 'درصد زمان انتظار پردازنده برای عملیات ورودی/خروجی (لینوکس)', 'numeric', 'percent', 'agent_push', 15, 1, 'host', '{"os":["linux"],"category":"cpu"}', datetime('now'), datetime('now')),
+    ('system.cpu.processor_queue_length', 'طول صف پردازنده', 'تعداد رشته‌های در انتظار در صف پردازنده (ویندوز)', 'numeric', 'count', 'agent_push', 15, 1, 'host', '{"os":["windows"],"category":"cpu"}', datetime('now'), datetime('now')),
+    ('system.memory.used_bytes', 'حافظه رم مصرفی', 'حافظه فیزیکی مصرف‌شده سیستم به بایت', 'numeric', 'bytes', 'agent_push', 30, 1, 'host', '{"os":["linux","windows"],"category":"memory"}', datetime('now'), datetime('now')),
+    ('system.swap.total_bytes', 'کل حافظه Swap', 'حجم کل فضای مبادله یا Pagefile به بایت', 'numeric', 'bytes', 'agent_push', 30, 1, 'host', '{"os":["linux","windows"],"category":"swap"}', datetime('now'), datetime('now')),
+    ('system.swap.used_bytes', 'حافظه Swap مصرفی', 'حجم مصرف‌شده از فضای مبادله به بایت', 'numeric', 'bytes', 'agent_push', 30, 1, 'host', '{"os":["linux","windows"],"category":"swap"}', datetime('now'), datetime('now')),
+    ('system.swap.free_bytes', 'حافظه Swap آزاد', 'حجم آزاد باقی‌مانده از فضای مبادله به بایت', 'numeric', 'bytes', 'agent_push', 30, 1, 'host', '{"os":["linux","windows"],"category":"swap"}', datetime('now'), datetime('now')),
+    ('system.disk.filesystem.total_bytes', 'ظرفیت کل فایل‌سیستم', 'ظرفیت کل نقطه اتصال یا درایو به بایت', 'numeric', 'bytes', 'agent_push', 60, 1, 'filesystem', '{"os":["linux","windows"],"category":"filesystem"}', datetime('now'), datetime('now')),
+    ('system.disk.filesystem.used_bytes', 'فضای مصرفی فایل‌سیستم', 'فضای مصرف‌شده فایل‌سیستم یا درایو به بایت', 'numeric', 'bytes', 'agent_push', 60, 1, 'filesystem', '{"os":["linux","windows"],"category":"filesystem"}', datetime('now'), datetime('now')),
+    ('system.disk.filesystem.available_bytes', 'فضای آزاد فایل‌سیستم', 'فضای قابل استفاده فایل‌سیستم برای کاربر غیرممتاز به بایت', 'numeric', 'bytes', 'agent_push', 60, 1, 'filesystem', '{"os":["linux","windows"],"category":"filesystem"}', datetime('now'), datetime('now')),
+    ('system.disk.filesystem.used_percent', 'درصد پر بودن فایل‌سیستم', 'نسبت فضای مصرفی فایل‌سیستم به کل ظرفیت', 'numeric', 'percent', 'agent_push', 60, 1, 'filesystem', '{"os":["linux","windows"],"category":"filesystem"}', datetime('now'), datetime('now')),
+    ('system.disk.io.read_ops_total', 'تعداد عملیات خواندن دیسک', 'شمارنده تجمعی عملیات خواندن کامل‌شده دیسک', 'counter', 'count', 'agent_push', 15, 1, 'disk', '{"os":["linux","windows"],"category":"disk_io"}', datetime('now'), datetime('now')),
+    ('system.disk.io.write_ops_total', 'تعداد عملیات نوشتن دیسک', 'شمارنده تجمعی عملیات نوشتن کامل‌شده دیسک', 'counter', 'count', 'agent_push', 15, 1, 'disk', '{"os":["linux","windows"],"category":"disk_io"}', datetime('now'), datetime('now')),
+    ('system.disk.io.read_time_ms_total', 'زمان خواندن دیسک', 'شمارنده تجمعی زمان صرف‌شده برای خواندن دیسک به میلی‌ثانیه', 'counter', 'ms', 'agent_push', 15, 1, 'disk', '{"os":["linux"],"category":"disk_io"}', datetime('now'), datetime('now')),
+    ('system.disk.io.write_time_ms_total', 'زمان نوشتن دیسک', 'شمارنده تجمعی زمان صرف‌شده برای نوشتن دیسک به میلی‌ثانیه', 'counter', 'ms', 'agent_push', 15, 1, 'disk', '{"os":["linux"],"category":"disk_io"}', datetime('now'), datetime('now')),
+    ('system.disk.io.busy_time_ms_total', 'زمان مشغولی دیسک', 'شمارنده تجمعی زمان انجام عملیات ورودی/خروجی دیسک به میلی‌ثانیه', 'counter', 'ms', 'agent_push', 15, 1, 'disk', '{"os":["linux"],"category":"disk_io"}', datetime('now'), datetime('now')),
+    ('network.interface.rx_errors_total', 'خطاهای دریافتی رابط شبکه', 'شمارنده تجمعی خطاهای دریافت روی کارت شبکه', 'counter', 'count', 'agent_push', 15, 1, 'interface', '{"os":["linux","windows"],"category":"network"}', datetime('now'), datetime('now')),
+    ('network.interface.tx_errors_total', 'خطاهای ارسالی رابط شبکه', 'شمارنده تجمعی خطاهای ارسال روی کارت شبکه', 'counter', 'count', 'agent_push', 15, 1, 'interface', '{"os":["linux","windows"],"category":"network"}', datetime('now'), datetime('now')),
+    ('network.interface.rx_dropped_total', 'بسته‌های ساقط‌شده دریافتی', 'شمارنده تجمعی بسته‌های ساقط‌شده در دریافت کارت شبکه', 'counter', 'count', 'agent_push', 15, 1, 'interface', '{"os":["linux","windows"],"category":"network"}', datetime('now'), datetime('now')),
+    ('network.interface.tx_dropped_total', 'بسته‌های ساقط‌شده ارسالی', 'شمارنده تجمعی بسته‌های ساقط‌شده در ارسال کارت شبکه', 'counter', 'count', 'agent_push', 15, 1, 'interface', '{"os":["linux","windows"],"category":"network"}', datetime('now'), datetime('now')),
+    ('network.interface.link_speed_bps', 'سرعت پیوند شبکه (bps)', 'سرعت اسمی کارت شبکه به بیت بر ثانیه', 'numeric', 'bps', 'agent_push', 60, 1, 'interface', '{"os":["linux","windows"],"category":"network"}', datetime('now'), datetime('now')),
+    ('network.interface.oper_state', 'وضعیت عملیاتی رابط شبکه', 'وضعیت عملیاتی کارت شبکه (up/down/unknown)', 'state', 'state', 'agent_push', 15, 1, 'interface', '{"os":["linux","windows"],"category":"network"}', datetime('now'), datetime('now')),
+    ('network.interface.admin_state', 'وضعیت اداری رابط شبکه', 'وضعیت فعال/غیرفعال اداری کارت شبکه', 'state', 'state', 'agent_push', 60, 1, 'interface', '{"os":["linux","windows"],"category":"network"}', datetime('now'), datetime('now')),
+    ('network.interface.rx_rate_bps', 'نرخ دریافت رابط شبکه', 'نرخ ترافیک دریافتی محاسبه‌شده به بیت بر ثانیه', 'rate', 'bps', 'agent_push', 15, 1, 'interface', '{"os":["linux","windows"],"category":"network"}', datetime('now'), datetime('now')),
+    ('network.interface.tx_rate_bps', 'نرخ ارسال رابط شبکه', 'نرخ ترافیک ارسالی محاسبه‌شده به بیت بر ثانیه', 'rate', 'bps', 'agent_push', 15, 1, 'interface', '{"os":["linux","windows"],"category":"network"}', datetime('now'), datetime('now')),
+    ('network.interface.bandwidth_utilization_percent', 'درصد بهره‌برداری پهنای باند', 'نسبت نرخ ترافیک جهت غالب به ظرفیت لینک (فقط با سرعت لینک معتبر)', 'numeric', 'percent', 'agent_push', 15, 1, 'interface', '{"os":["linux","windows"],"category":"network"}', datetime('now'), datetime('now')),
+    ('system.service.enabled', 'وضعیت راه‌اندازی سرویس', 'وضعیت پیکربندی شروع خودکار سرویس (enabled/disabled/static/...)', 'state', 'state', 'agent_push', 60, 1, 'service', '{"os":["linux","windows"],"category":"service"}', datetime('now'), datetime('now')),
+    ('system.sensor.temperature_celsius', 'دمای حسگر سخت‌افزار', 'دمای حسگر حرارتی بر حسب درجه سانتی‌گراد (اختیاری)', 'numeric', 'celsius', 'agent_push', 60, 1, 'sensor', '{"os":["linux"],"category":"sensor"}', datetime('now'), datetime('now')),
+    ('system.collector.status', 'وضعیت جمع‌آورنده پایش', 'وضعیت دسترسی و پشتیبانی هر زیرسیستم پایش روی میزبان', 'state', 'state', 'agent_push', 60, 1, 'collector', '{"os":["linux","windows"],"category":"collector"}', datetime('now'), datetime('now'));
+"""
+
+
+def _endpoint_metric_observations(connection):
+    from netagent.services.endpoint_catalog import seed_endpoint_items
+
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(metric_series)")}
+    for name, declaration in (("last_metadata_json", "TEXT"), ("last_success_epoch", "REAL")):
+        if name not in columns:
+            connection.execute(f"ALTER TABLE metric_series ADD COLUMN {name} {declaration}")
+    connection.execute("CREATE INDEX IF NOT EXISTS idx_metric_agent_resource ON metric_series(agent_id,resource_type,resource_name)")
+    connection.execute("""UPDATE metric_series AS ms SET last_metadata_json = (
+        SELECT metadata_json FROM metric_samples WHERE series_id=ms.id
+        ORDER BY ts_epoch DESC,id DESC LIMIT 1)
+        WHERE EXISTS(SELECT 1 FROM metric_samples WHERE series_id=ms.id)""")
+    connection.execute("""UPDATE metric_series AS ms SET last_success_epoch = COALESCE(
+        (SELECT MAX(ts_epoch) FROM metric_samples WHERE series_id=ms.id
+         AND (value_numeric IS NOT NULL OR value_text IS NOT NULL)
+         AND COALESCE(json_extract(metadata_json,'$.collection_status'),'available') IN ('available','not_configured')),
+        CASE WHEN (last_value_numeric IS NOT NULL OR last_value_text IS NOT NULL)
+             AND COALESCE(json_extract(last_metadata_json,'$.collection_status'),'available') IN ('available','not_configured')
+             THEN last_epoch END)""")
+    seed_endpoint_items(connection)
+
+
+MIGRATIONS["013_endpoint_metric_observations"] = _endpoint_metric_observations
+
 
 def apply_migrations(connection):
     for name, sql in sorted(MIGRATIONS.items()):

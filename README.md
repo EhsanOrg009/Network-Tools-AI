@@ -8,4 +8,6 @@ See the [English monitoring architecture and operating contract](docs/monitoring
 
 The [advanced endpoint operating contract and metric catalog](docs/endpoint-monitoring.md) and [Persian counterpart](docs/endpoint-monitoring.fa.md) describe implemented collectors, conditional Windows support, API access and dashboard operation. The [pre-implementation audit](docs/endpoint-monitoring-audit.fa.md) records the preserved local baseline.
 
+Event Intelligence groups newly observed Alerts, correlates versioned evidence into incidents and gates requests to the existing AI worker. Open **گروه‌ها و رخدادها** in the dashboard. Processing defaults to disabled. [Operating guide](docs/event-intelligence.md) · [راهنمای فارسی](docs/event-intelligence.fa.md)
+
 Run `npm test` and `npm run build` in `dashboard/`, then run Python checks from the repository root with `.venv/bin/python -m pytest -q`. The full Python suite includes dashboard page routes and requires the built SPA in a fresh checkout. Default tests use temporary databases and mocked network/model calls.

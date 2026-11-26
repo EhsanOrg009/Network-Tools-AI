@@ -266,6 +266,7 @@ class AlertAnalysisWorker:
         self._failure_streak = 0
         self._batch_consecutive_failures = 0
         self._next_probe = 0.0
+        self._intel_turn = True
 
     # -- queue maintenance ------------------------------------------------------
 
@@ -275,7 +276,7 @@ class AlertAnalysisWorker:
         Automatic admission happens atomically in Database.insert_alert.
         Kept for existing offline callers; APIs use request_alert_analysis.
         """
-        if not self.db.security_ai_auto_enabled():
+        if not self.db.security_ai_auto_enabled() or self.db.intel.mode() == "enforced":
             return 0
         limit = limit or self.settings.ai_analysis_backlog_limit
         backlog = self.db.pending_alert_analysis_count()
@@ -508,6 +509,10 @@ class AlertAnalysisWorker:
         """
         if self.llm is None:
             return False
+        from netagent.services.intelligence import worker as intel_worker
+        if self._intel_turn and intel_worker.process(self):
+            self._intel_turn = False
+            return True
         self.db.promote_analysis_intake(self.settings.ai_analysis_backlog_limit)
         try:
             batch = self.db.claim_next_alert_analysis_batch(
@@ -520,7 +525,8 @@ class AlertAnalysisWorker:
             self._failure_streak = min(self._failure_streak + 1, 10)
             return False
         if not batch:
-            return False
+            return not self._intel_turn and intel_worker.process(self)
+        self._intel_turn = True
         if len(batch) == 1:
             self._analyze_single(batch[0])
             return True
@@ -666,6 +672,8 @@ class AlertAnalysisWorker:
                 if isinstance(self.llm, LLMClient) and time.monotonic() >= self._next_probe:
                     self._next_probe = time.monotonic() + 60
                     if self.llm.connection_status()["ok"]:
+                        from netagent.services.intelligence.worker import provider_available
+                        provider_available(self.db.intel)
                         self.db.retry_provider_analyses(max_attempts=self.settings.ai_analysis_max_attempts,
                                                        capacity=self.settings.ai_analysis_backlog_limit)
                 worked = self.process_one()
@@ -684,6 +692,8 @@ class AlertAnalysisWorker:
     def start(self) -> None:
         if self._thread is not None:
             return
+        from netagent.services.intelligence.worker import recover
+        recover(self.db.intel, self.settings.llm_timeout_cooldown_seconds)
         self.db.recover_processing_analyses(delay_seconds=self.settings.llm_timeout_cooldown_seconds)
         self._stop.clear()
         self._thread = threading.Thread(

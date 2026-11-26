@@ -32,6 +32,13 @@ class FixtureLLM:
         return {"ok": True, "detail": "synthetic_fixture"}
 
     def chat(self, messages, **kwargs):
+        if "defensive monitoring analyst" in messages[0]["content"]:
+            evidence = json.loads(messages[-1]["content"])["evidence"]
+            return json.dumps({"summary": "شواهد آزمایشی رخداد بررسی شد.", "observed_facts": ["ثبت امضا روی حسگر آزمایشی"],
+                "hypotheses": [], "alternative_hypotheses": [], "severity_assessment": "نیازمند بررسی مدیر",
+                "confidence": "unknown", "evidence_alert_ids": [evidence["samples"][0]["alert_id"]],
+                "investigation_steps": ["بازبینی شواهد اصلی"], "suggested_remediation": [],
+                "missing_information": ["هویت دستگاه"], "change_since_previous": "ارزیابی شواهد نسخهٔ جاری"})
         return json.dumps({"summary": "تحلیل آزمایشی: تطابق قانون در شواهد این رویداد دیده شد.",
                            "importance": "medium", "evidence": ["دادهٔ ساختگی آزمون مرورگر"],
                            "anomaly_likelihood": "low", "confidence": "medium",
@@ -175,6 +182,21 @@ def prepare_performance():
     db.agent_heartbeat("agt_qa_2", claimed_ips=["192.0.2.12"])
     seed_performance("agt_qa_2", anchor, 0)
     seed_performance("agt_qa_3", anchor, 2 * 3600)
+    return {"ready": True}
+
+
+@app.post("/__qa__/intelligence", dependencies=[Depends(admin_access)])
+def seed_intelligence():
+    anchor = datetime.now(timezone.utc).isoformat()
+    for i in range(7):
+        raw = json.dumps({"timestamp": anchor, "event_type": "alert", "flow_id": 4200+i,
+            "in_iface": "qa0", "sensor_name": "qa-sensor", "src_ip": "192.0.2.41", "dest_ip": "198.51.100.8",
+            "src_port": 49000+i, "dest_port": 443, "proto": "TCP", "app_proto": "tls", "direction": "outbound",
+            "alert": {"signature_id": 4242 if i<6 else 4343, "signature": "QA repeated TLS" if i<6 else "QA second indicator",
+                      "category": "Fixture", "severity": 1, "action": "allowed"}})
+        event, error = parse_eve_line(raw)
+        assert not error
+        store_event(db, event, raw)
     return {"ready": True}
 
 

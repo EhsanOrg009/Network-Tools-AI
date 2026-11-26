@@ -47,7 +47,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 def _cmd_ingest_once(args: argparse.Namespace) -> int:
     settings = load_settings()
-    db = Database(settings.database_path)
+    db = Database(settings.database_path, intel_queue_capacity=settings.ai_analysis_backlog_limit)
     monitor = Monitor(db, settings)
     try:
         result = monitor.poll_once()

@@ -100,7 +100,7 @@ def _tokenize(text: str) -> set[str]:
 def retrieve_memories(
     db: Database, *, agent_id: str | None = None, ip: str | None = None,
     process: str | None = None, service: str | None = None,
-    keywords: str | None = None, limit: int = 8,
+    keywords: str | None = None, limit: int = 8, strict_scope: bool = False,
 ) -> list[dict[str, Any]]:
     """Related APPROVED memories for an analysis context, scored by scope
     specificity. Retrieval never mutates anything except hit counters."""
@@ -128,7 +128,21 @@ def retrieve_memories(
     pool = db.usable_memories()
     scored = []
     for m in pool:
+        if strict_scope:
+            # A keyword or service match cannot grant access to another host's
+            # or agent's approved memory. All populated bindings must match.
+            if any(m.get(k) and m[k] != value for k, value in (
+                    ("agent_id", agent_id), ("host", ip), ("process", process), ("service", service))):
+                continue
+            if m.get("network") and not _memory_matches_IP({"network": m["network"]}, ip):
+                continue
+            binding = {"agent": "agent_id", "host": "host", "process": "process",
+                       "network": "network", "service": "service"}.get(m["scope"])
+            if m["scope"] == "event" or (binding and not m.get(binding)):
+                continue
         s = score(m)
+        if strict_scope and m["scope"] == "global":
+            s = max(0.5, s)
         # explicitly-bound-to-other-agent rules never match
         if s <= 0.0:
             continue

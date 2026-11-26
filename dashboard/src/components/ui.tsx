@@ -198,3 +198,10 @@ export function CountPill({ n, tone = "warn" }: { n: number; tone?: "warn" | "ac
   const cls = { warn: "badge-warn", accent: "badge-accent", danger: "badge-danger" }[tone];
   return <span className={`badge ${cls}`}>{faNum(n)}</span>;
 }
+
+export function Pager({ page, total, size, onPage }: { page: number; total: number; size: number; onPage: (n: number) => void }) {
+  if (total <= size && page === 0) return null;
+  return <nav className="row" aria-label="صفحه‌بندی"><button className="btn sm" disabled={!page} onClick={() => onPage(page-1)}>قبلی</button>
+    <span>{faNum(page+1)} / {faNum(Math.max(1, Math.ceil(total/size)))}</span>
+    <button className="btn sm" disabled={(page+1)*size >= total} onClick={() => onPage(page+1)}>بعدی</button></nav>;
+}

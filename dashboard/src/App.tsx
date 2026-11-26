@@ -16,6 +16,7 @@ const AgentsPage = lazy(() => import("./pages/Agents"));
 const PendingAgentsPage = lazy(() => import("./pages/PendingAgents"));
 const AgentDetailPage = lazy(() => import("./pages/AgentDetail"));
 const DiscoveryPage = lazy(() => import("./pages/Discovery"));
+const EventIntelligence = lazy(() => import("./pages/EventIntelligence"));
 const SecurityPage = lazy(() => import("./pages/Security"));
 const InvestigationsPage = lazy(() => import("./pages/Investigations"));
 const AIActivityPage = lazy(() => import("./pages/AIActivity"));
@@ -26,6 +27,7 @@ const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 const NAV = [
   { to: "/dashboard", label: "نمای کلی", icon: IconGauge, group: "پایش و عملیات", description: "دید یکپارچه از شبکه، هشدارها و کارهای در انتظار شما.", code: "OVERVIEW" },
   { to: "/dashboard/security", label: "مرکز امنیت", icon: IconShield, group: "پایش و عملیات", description: "از رویداد تا بینش؛ تحلیل امنیت با کنترل مستقیم شما.", code: "SECURITY OPERATIONS" },
+  { to: "/dashboard/intelligence", label: "گروه‌ها و رخدادها", icon: IconNodes, group: "پایش و عملیات", description: "بررسی شواهد، تصمیم‌های تحلیل و چرخهٔ رخدادهای امنیتی.", code: "EVENT INTELLIGENCE" },
   { to: "/dashboard/agents", label: "عامل‌ها", icon: IconAgents, group: "پایش و عملیات", description: "وضعیت ارتباط، موجودی سیستم و ابزارهای مدیریت نقاط پایانی.", code: "ENDPOINTS" },
   { to: "/dashboard/discovery", label: "کشف شبکه", icon: IconWifi, group: "پایش و عملیات", description: "شبکه‌های مشاهده‌شده و محدودهٔ مجاز برای کشف و عیب‌یابی.", code: "NETWORK DISCOVERY" },
   { to: "/dashboard/investigations", label: "بررسی‌های هوشمند", icon: IconBrain, group: "هوش و تحلیل", description: "بررسی شواهد شبکه و پاسخ به پرسش‌های عملیاتی.", code: "INVESTIGATIONS" },
@@ -87,6 +89,12 @@ function QuickNavigation({ onClose }: { onClose: () => void }) {
   </Dialog>;
 }
 
+function pageMeta(pathname: string) {
+  return pathname.startsWith("/dashboard/agents/")
+    ? { ...NAV.find(n => n.to === "/dashboard/agents")!, label: "جزئیات عامل", code: "ENDPOINT WORKSPACE" }
+    : NAV.find((n) => n.to === pathname || (n.to === "/dashboard/intelligence" && pathname.startsWith(n.to + "/"))) ?? NAV[0];
+}
+
 function AppBar({ onMenu, menuOpen, onNavigate }: { onMenu: () => void; menuOpen: boolean; onNavigate: () => void }) {
   const { theme, toggle } = useTheme();
   const feed = useLiveFeed(20000, async () => {
@@ -94,7 +102,7 @@ function AppBar({ onMenu, menuOpen, onNavigate }: { onMenu: () => void; menuOpen
     return true;
   });
   const location = useLocation();
-  const title = location.pathname.startsWith("/dashboard/agents/") ? "جزئیات عامل" : NAV.find((n) => n.to === location.pathname)?.label ?? "نمای کلی";
+  const title = pageMeta(location.pathname).label;
   return <header className="appbar">
     <button className="btn ghost icon-btn nav-menu" onClick={onMenu} aria-label="بازکردن منوی ناوبری" aria-expanded={menuOpen} aria-controls="main-navigation"><IconMenu size={20} /></button>
     <div className="breadcrumb"><IconNodes size={16} /><span>مرکز عملیات</span><IconChevron size={12} /><b>{title}</b></div>
@@ -138,9 +146,7 @@ function ShellInner() {
     return () => document.removeEventListener("keydown", escape);
   }, [menuOpen]);
   if (!authenticated) return <TokenGate />;
-  const meta = location.pathname.startsWith("/dashboard/agents/")
-    ? { ...NAV[2], label: "جزئیات عامل", code: "ENDPOINT WORKSPACE" }
-    : NAV.find((n) => n.to === location.pathname) ?? NAV[0];
+  const meta = pageMeta(location.pathname);
   return <div className="shell">
     <a className="skip-link" href="#page-content">رفتن به محتوای صفحه</a>
     <Sidebar open={menuOpen} onClose={() => setMenuOpen(false)} />
@@ -159,6 +165,7 @@ function ShellInner() {
             <Route path="/dashboard/pending" element={<PendingAgentsPage />} />
             <Route path="/dashboard/agents/:agentId" element={<AgentDetailPage />} />
             <Route path="/dashboard/discovery" element={<DiscoveryPage />} />
+            <Route path="/dashboard/intelligence/:sid?" element={<EventIntelligence />} />
             <Route path="/dashboard/security" element={<SecurityPage />} />
             <Route path="/dashboard/investigations" element={<InvestigationsPage />} />
             <Route path="/dashboard/ai-activity" element={<AIActivityPage />} />

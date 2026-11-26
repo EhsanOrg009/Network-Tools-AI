@@ -8,6 +8,7 @@ const assert = require("node:assert/strict");
 
 const base = "http://127.0.0.1:8765";
 let token;
+const focusedIntelligence = process.argv.includes("--intelligence");
 const focusedPerformance = process.argv.includes("--performance");
 const output = path.resolve(process.env.DASHBOARD_QA_OUTPUT_DIR || "docs/dashboard");
 const artifacts = path.join(output, "screenshots");
@@ -64,6 +65,7 @@ async function navigate(route) {
 }
 async function screenshot(name) {
   if (focusedPerformance && !name.startsWith("performance-")) return;
+  if (focusedIntelligence && !name.startsWith("intelligence-")) return;
   const png = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
   fs.writeFileSync(path.join(artifacts, name + ".png"), Buffer.from(png.data, "base64"));
 }
@@ -74,6 +76,97 @@ async function api(route, method = "GET", body) {
 }
 async function viewport(width, height) {
   await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 760 });
+}
+
+async function verifyIntelligence() {
+  const root = "/api/admin/v1/intelligence";
+  const route = "/dashboard/intelligence";
+  const passed = [];
+  const record = scenario => passed.push({ scenario, passed: true });
+  const btn = text => `Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === ${JSON.stringify(text)})`;
+  const click = async text => { await until("!!(" + btn(text) + ")"); await evaluate(btn(text) + ".click()"); };
+  const has = text => `document.querySelector('.intel')?.innerText.includes(${JSON.stringify(text)})`;
+  const select = async (selector, value) => evaluate(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)}); el.value = ${JSON.stringify(value)};
+    el.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+  await viewport(1440, 1000);
+  await navigate(route);
+  await until(has("گروهی یافت نشد"));
+  assert.equal((await api(root+"/summary")).mode, "disabled");
+  const writes = requests.filter(r => r.url.includes(root) && r.method !== "GET").length;
+  assert.equal(writes, 0);
+  record("Default disabled and empty workspace opens without analysis or writes");
+  await select(".intel-controls select", "shadow");
+  await evaluate("document.querySelector('.intel-controls input').click()");
+  await click("ثبت تغییر سیاست");
+  await until("!!document.querySelector('dialog[open]')");
+  await click("ثبت سیاست");
+  await until("!document.querySelector('dialog[open]') && document.querySelector('.intel .badge-accent')?.textContent === 'سایه'");
+  await api("/__qa__/intelligence", "POST", {});
+  await navigate(route);
+  await until(has("QA repeated TLS"));
+  const summary = await api(root+"/summary");
+  assert.equal(summary.groups, 2); assert.equal(summary.active_incidents, 1); assert.equal(summary.auto_enabled, false);
+  assert.equal(summary.completed_group_analyses, 0);
+  await select('.intel-filters select[name=severity]', "2");
+  await click("اعمال فیلترها");
+  await until(has("گروهی یافت نشد"));
+  await select('.intel-filters select[name=severity]', "1");
+  await click("اعمال فیلترها");
+  await until(has("QA repeated TLS"));
+  assert.equal(await evaluate("document.querySelectorAll('.intel table.data tbody tr').length"), 2);
+  await screenshot("intelligence-groups-dark");
+  record("Audited shadow mode, seven raw alerts, two filtered groups, one incident and no automatic model requests");
+  await evaluate("Array.from(document.querySelectorAll('.intel table a')).find(a=>a.textContent.includes('QA repeated TLS')).click()");
+  await until(has("نمونه‌های نماینده"));
+  const group = await evaluate("location.pathname.split('/').pop()");
+  await evaluate("Array.from(document.querySelectorAll('.intel button')).find(b=>b.textContent.includes('نخستین شاهد')).click()");
+  await until("document.querySelector('dialog pre')?.textContent.includes('4242')");
+  await evaluate("document.querySelector('dialog button[aria-label=\"بستن پنجره\"]').click()");
+  await click("تصمیم‌های تحلیل");
+  await until(has("شواهد تکراری"));
+  await click("روابط");
+  await until("!!document.querySelector('.intel article a')");
+  await evaluate("document.querySelector('.intel article a').click()");
+  await until(has("مدیریت رخداد"));
+  const incident = await evaluate("location.pathname.split('/').pop()");
+  record("Representative Alert opens its original EVE, gate history explains repeats and a provenance link opens the incident");
+  await select(".intel-actions select", "ACKNOWLEDGED");
+  await evaluate(`(() => {const el=document.querySelector('.intel-actions input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'بررسی مدیر آزمایشی'); el.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await click("ثبت وضعیت");
+  await until(has("تغییر وضعیت ثبت شد"));
+  await click("چرخهٔ رخداد");
+  await until(has("بررسی مدیر آزمایشی"));
+  await click("ثبت بررسی هوشمند");
+  await until(has("درخواست شمارهٔ"));
+  for (let i=0; i<60; i++) {
+    if ((await api(root+"/subjects/"+incident)).latest_analysis) break;
+    await pause(100);
+  }
+  await navigate(route+"/"+incident);
+  await until("Array.from(document.querySelectorAll('details summary')).some(s=>s.textContent.includes('آخرین تحلیل'))");
+  await evaluate("Array.from(document.querySelectorAll('details summary')).find(s=>s.textContent.includes('آخرین تحلیل')).click()");
+  await until(has("شواهد آزمایشی رخداد بررسی شد"));
+  assert.equal((await api(root+"/subjects/"+incident+"/history?section=analyses")).items[0].status,"COMPLETED");
+  record("Authenticated acknowledgment keeps its reason and an explicit investigation completes through the synthetic provider");
+  await evaluate("document.querySelector('button[aria-label=\"تغییر پوسته\"]').click()");
+  await until("document.documentElement.dataset.theme === 'light'");
+  await screenshot("intelligence-incident-light");
+  for (const width of [390,320]) {
+    await viewport(width,844);
+    for (const page of [route, route+"/"+group, route+"/"+incident]) {
+      await navigate(page);
+      assert.equal(await evaluate("document.documentElement.dir === 'rtl' && document.documentElement.scrollWidth <= innerWidth + 1"), true, "Intel RTL overflow "+page);
+    }
+    if (width===390) await screenshot("intelligence-incident-mobile");
+  }
+  assert.deepEqual(errors, []);
+  record("Persian RTL group and incident pages render in both themes and at 390px and 320px with zero console or HTTP errors");
+  fs.writeFileSync(path.join(output,"intelligence-verification.json"), JSON.stringify({
+    timestamp: new Date().toISOString(), browser:(await send("Browser.getVersion")).product,
+    environment:"real FastAPI, temporary SQLite, synthetic EVE and model, Chrome CDP", results:passed, errors,
+  },null,2)+"\n");
+  results.push(...passed);
 }
 
 async function verifyPerformance() {
@@ -213,6 +306,13 @@ async function verifyPerformance() {
   await evaluate(`(() => { const input = document.querySelector('#admin-token'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(token)}); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   await pause(100);
   await evaluate("document.querySelector('.login-form button[type=submit]').click()");
+  if (focusedIntelligence) {
+    await until("!!document.querySelector('.page-heading h1')");
+    await verifyIntelligence();
+    console.log(JSON.stringify({ passed: results.length, errors }));
+    socket.close();
+    return;
+  }
   if (focusedPerformance) {
     await until("!!document.querySelector('.page-heading h1')");
     await verifyPerformance();
@@ -298,7 +398,7 @@ async function verifyPerformance() {
   assert.equal((await api("/api/admin/v1/security-ai")).counts.COMPLETED, 2);
   results.push({ scenario: "UI toggle enables only fresh ingestion and OFF prevents the next automatic job", passed: true });
 
-  const routes = ["", "/security", "/agents", "/discovery", "/pending", "/investigations", "/ai-activity", "/ai-knowledge", "/ai-actions", "/settings", "/agents/agt_qa_1", "/agents/agt_qa_3"];
+  const routes = ["", "/security", "/intelligence", "/agents", "/discovery", "/pending", "/investigations", "/ai-activity", "/ai-knowledge", "/ai-actions", "/settings", "/agents/agt_qa_1", "/agents/agt_qa_3"];
   for (const route of routes) {
     await navigate("/dashboard" + route);
     assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), true, "Desktop overflow: " + route);
@@ -340,7 +440,7 @@ async function verifyPerformance() {
   await screenshot("security-table-mobile");
   await evaluate("document.querySelector('.nav-menu').click()");
   await until("!!document.querySelector('.sidebar.is-open')");
-  assert.equal(await evaluate("document.querySelector('.sidebar nav').querySelectorAll('a').length"), 10);
+  assert.equal(await evaluate("document.querySelector('.sidebar nav').querySelectorAll('a').length"), 11);
   await screenshot("mobile-navigation");
   await evaluate("document.querySelector('.sidebar nav a[href=\"/dashboard/ai-knowledge\"]').click()");
   await until("!document.querySelector('.sidebar.is-open') && document.querySelector('.page-heading h1').innerText.includes('حافظه')");
@@ -414,6 +514,7 @@ async function verifyPerformance() {
     assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth + 1'), true, 'Small mobile overflow: ' + route);
   }
   results.push({ scenario: "every destination retains RTL layout at 320 pixels", passed: true });
+  await verifyIntelligence();
   await evaluate("document.querySelector('button[aria-label=\"خروج از داشبورد\"]').click()");
   await until("!!document.querySelector('#admin-token')");
   results.push({ scenario: "logout returns to the login screen", passed: true });

@@ -13,6 +13,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from netagent import __version__
 from netagent.agent.llm_client import LLMClient
+from netagent.api.intelligence_routes import router as intelligence_router
 from netagent.api.agent_routes import router as agent_router
 from netagent.api.admin_routes import admin_access, router as admin_router
 from netagent.api.dashboard_routes import router as dashboard_router
@@ -125,7 +126,8 @@ def create_app(settings: Settings | None = None, start_monitor: bool | None = No
         start_monitor = settings.enable_monitor
 
     db = Database(settings.database_path, analysis_intake_limit=settings.ai_analysis_intake_limit,
-                  observability_bucket_hours=settings.observability_bucket_hours)
+                  observability_bucket_hours=settings.observability_bucket_hours,
+                  intel_queue_capacity=settings.ai_analysis_backlog_limit)
     from netagent.services.signing import initialize as initialize_signing
     initialize_signing(db, settings)
     monitor = Monitor(db, settings)
@@ -218,6 +220,7 @@ def create_app(settings: Settings | None = None, start_monitor: bool | None = No
     app.include_router(router, dependencies=[Depends(admin_access)])
     app.include_router(agent_router)
     app.include_router(admin_router, dependencies=[Depends(admin_access)])
+    app.include_router(intelligence_router, dependencies=[Depends(admin_access)])
     app.include_router(dashboard_router, dependencies=[Depends(admin_access)])
 
     @app.get(

@@ -45,6 +45,16 @@ Public فقط liveness و رابط مستندات/SPA است. `/health` جزئی
 | POST | `/api/admin/v1/enrollment-requests/{request_id}/reject` | رد درخواست ثبت‌نام عامل | Bearer، رد در Backend | فقط توکن مدیر | Admin Full | پایگاه داده | بالا |
 | GET | `/api/admin/v1/enrollment-tokens` | فهرست توکن‌های ثبت‌نام اخیر | Bearer، رد در Backend | فقط توکن مدیر | Admin Read Only | پایگاه داده | بالا |
 | POST | `/api/admin/v1/enrollment-tokens` | صدور توکن ثبت‌نام یک‌بارمصرف برای عامل جدید | Bearer، رد در Backend | فقط توکن مدیر | Admin Full | پایگاه داده | بالا |
+| GET | `/api/admin/v1/intelligence/alerts/{alert_id}` | مشاهدهٔ شاهد اصلی | Bearer، رد در Backend | فقط توکن مدیر | Admin Read Only | پایگاه داده | بالا |
+| PUT | `/api/admin/v1/intelligence/config` | تنظیم پردازش رخدادها | Bearer، رد در Backend | فقط توکن مدیر | Admin Full | پایگاه داده | بالا |
+| POST | `/api/admin/v1/intelligence/incidents/{sid}/transition` | تغییر وضعیت رخداد | Bearer، رد در Backend | فقط توکن مدیر | Admin Full | پایگاه داده | بالا |
+| GET | `/api/admin/v1/intelligence/rules` | مشاهدهٔ قواعد هم‌بستگی | Bearer، رد در Backend | فقط توکن مدیر | Admin Read Only | پایگاه داده | بالا |
+| PUT | `/api/admin/v1/intelligence/rules` | ثبت نسخهٔ قاعدهٔ هم‌بستگی | Bearer، رد در Backend | فقط توکن مدیر | Admin Full | پایگاه داده | بالا |
+| GET | `/api/admin/v1/intelligence/subjects` | فهرست گروه‌ها یا رخدادها | Bearer، رد در Backend | فقط توکن مدیر | Admin Read Only | پایگاه داده | بالا |
+| GET | `/api/admin/v1/intelligence/subjects/{sid}` | جزئیات موضوع امنیتی | Bearer، رد در Backend | فقط توکن مدیر | Admin Read Only | پایگاه داده | بالا |
+| POST | `/api/admin/v1/intelligence/subjects/{sid}/analyze` | درخواست تحلیل شواهد | Bearer، رد در Backend | فقط توکن مدیر | Admin Full | پایگاه داده | بالا |
+| GET | `/api/admin/v1/intelligence/subjects/{sid}/history` | تاریخچه و روابط موضوع | Bearer، رد در Backend | فقط توکن مدیر | Admin Read Only | پایگاه داده | بالا |
+| GET | `/api/admin/v1/intelligence/summary` | آمار گروه‌ها و رخدادها | Bearer، رد در Backend | فقط توکن مدیر | Admin Read Only | پایگاه داده | بالا |
 | GET | `/api/admin/v1/networks` | فهرست شبکه‌های کشف‌شده و محدوده‌ی مؤثر اسکن | Bearer، رد در Backend | فقط توکن مدیر | Admin Read Only | پایگاه داده | بالا |
 | GET | `/api/admin/v1/security-ai` | وضعیت واقعی صف و کنترل تحلیل امنیت | Bearer، رد در Backend | فقط توکن مدیر | Admin Read Only | پایگاه داده | بالا |
 | PUT | `/api/admin/v1/security-ai/automatic` | تغییر ماندگار تحلیل خودکار؛ پیش‌فرض خاموش | Bearer، رد در Backend | فقط توکن مدیر | Admin Full | پایگاه داده | بالا |

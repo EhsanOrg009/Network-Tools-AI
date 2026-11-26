@@ -583,7 +583,7 @@ def _now_iso() -> str:
 
 class Database:
     def __init__(self, path: str | Path, *, analysis_intake_limit: int = 1000,
-                 observability_bucket_hours: int = 90 * 24):
+                 observability_bucket_hours: int = 90 * 24, intel_queue_capacity: int = 200):
         self.analysis_intake_limit = analysis_intake_limit
         self.observability_bucket_hours = max(24, min(int(observability_bucket_hours), 365 * 24))
         self.path = Path(path)
@@ -607,6 +607,9 @@ class Database:
             except BaseException:
                 self._conn.close()
                 raise
+
+        from netagent.services.intelligence.store import IntelligenceStore
+        self.intel = IntelligenceStore(self, intel_queue_capacity)
 
     def _archive_legacy_tables(self) -> None:
         for name in _LEGACY_ORPHAN_TABLES:
@@ -826,7 +829,10 @@ class Database:
                     else None,
                 ),
             )
-            if self.security_ai_auto_enabled() and self._conn.execute(
+            mode = self.intel.mode()
+            if mode != "disabled":
+                self.intel.observe(int(cur.lastrowid), alert, mode)
+            if mode != "enforced" and self.security_ai_auto_enabled() and self._conn.execute(
                 "SELECT COUNT(*) FROM ai_analysis_intake"
             ).fetchone()[0] < self.analysis_intake_limit:
                 from netagent.services.ai_analysis import analysis_priority
@@ -2362,7 +2368,7 @@ class Database:
                 self.set_meta("security_ai_backlog_policy", policy)
                 self.set_meta("security_ai_backlog_limit", str(limit))
                 admitted = 0
-                if enabled and not old and policy == "recent_unprocessed":
+                if enabled and not old and policy == "recent_unprocessed" and self.intel.mode() != "enforced":
                     from netagent.services.ai_analysis import analysis_priority
                     room = max(0, self.analysis_intake_limit - self._conn.execute("SELECT COUNT(*) FROM ai_analysis_intake").fetchone()[0])
                     rows = self._conn.execute(
@@ -2530,6 +2536,10 @@ class Database:
             if origin != "manual" and not self.security_ai_auto_enabled():
                 return False
             intake = self._conn.execute("SELECT * FROM ai_analysis_intake WHERE alert_id=?", (alert_id,)).fetchone()
+            if self.intel.mode() == "enforced" and origin != "manual" and intake is None:
+                # Existing intake is already admitted. New automatic work must
+                # pass the subject gate even when a legacy caller races rollout.
+                return False
             if intake:
                 job_id, created_at = intake["job_id"], intake["created_at"]
             cur = self._conn.execute(

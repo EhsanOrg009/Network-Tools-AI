@@ -1,0 +1,28 @@
+{
+  "timestamp": "2026-11-26T16:29:20.650Z",
+  "browser": "Chrome/157.0.8103.78",
+  "environment": "real FastAPI, temporary SQLite, synthetic EVE and model, Chrome CDP",
+  "results": [
+    {
+      "scenario": "Default disabled and empty workspace opens without analysis or writes",
+      "passed": true
+    },
+    {
+      "scenario": "Audited shadow mode, seven raw alerts, two filtered groups, one incident and no automatic model requests",
+      "passed": true
+    },
+    {
+      "scenario": "Representative Alert opens its original EVE, gate history explains repeats and a provenance link opens the incident",
+      "passed": true
+    },
+    {
+      "scenario": "Authenticated acknowledgment keeps its reason and an explicit investigation completes through the synthetic provider",
+      "passed": true
+    },
+    {
+      "scenario": "Persian RTL group and incident pages render in both themes and at 390px and 320px with zero console or HTTP errors",
+      "passed": true
+    }
+  ],
+  "errors": []
+}

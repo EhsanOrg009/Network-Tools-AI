@@ -50,6 +50,7 @@ interface Summary {
 
 const TASK_LABEL: Record<string, string> = {
   alert_analysis: "تحلیل هشدار (تکی)",
+  event_intelligence: "تحلیل گروه یا رخداد",
   alert_analysis_batch: "تحلیل گروهی هشدارها",
   investigation: "بررسی هوشمند",
 };
@@ -385,6 +386,7 @@ export default function AIActivityPage() {
             >
               <option value="">همه انواع</option>
               <option value="alert_analysis">تحلیل هشدار</option>
+              <option value="event_intelligence">تحلیل گروه یا رخداد</option>
               <option value="alert_analysis_batch">تحلیل گروهی</option>
               <option value="investigation">بررسی هوشمند</option>
             </select>

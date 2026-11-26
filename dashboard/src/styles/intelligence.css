@@ -1,0 +1,17 @@
+.intel { display: grid; gap: 16px; min-width: 0; }
+.intel > *, .intel .card { min-width: 0; }
+.intel .stats-grid { margin: 0; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 1050px) { .intel .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.intel-controls, .intel-filters, .intel-actions { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }
+.intel-filters { margin: 16px 0; }
+.intel-filters label, .intel-controls label:has(select), .intel-actions label { display: grid; gap: 4px; font-size: 12px; color: var(--text-2); }
+.intel-filters input { max-width: 165px; }
+.intel select { padding: 7px 9px; color: var(--text-1); background: var(--bg-input); border: 1px solid var(--border); border-radius: 7px; font: inherit; }
+.intel small { display: block; color: var(--text-3); }
+.intel td a, .intel a { color: var(--accent); }
+.intel .tabs { max-width: 100%; overflow-x: auto; }
+.intel dl { display: grid; grid-template-columns: repeat(auto-fit,minmax(145px,1fr)); gap: 14px; margin: 12px 0; }
+.intel dt { color: var(--text-3); font-size: 12px; }
+.intel dd { margin: 3px 0; overflow-wrap: anywhere; }
+.intel article { padding-block: 10px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.intel-raw { direction: ltr; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 65vh; overflow: auto; }

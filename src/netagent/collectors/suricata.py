@@ -60,17 +60,17 @@ def parse_eve_line(line: str) -> tuple[ParsedEvent | None, str | None]:
 
     try:
         ev = ParsedEvent(
-            ts=payload.get("timestamp"),
-            ts_epoch=parse_iso_epoch(payload.get("timestamp")),
+            ts=_text(payload.get("timestamp")),
+            ts_epoch=parse_iso_epoch(_text(payload.get("timestamp"))),
             event_type=payload.get("event_type"),
             flow_id=payload.get("flow_id"),
-            src_ip=payload.get("src_ip"),
+            src_ip=_text(payload.get("src_ip")),
             src_port=payload.get("src_port"),
-            dest_ip=payload.get("dest_ip"),
+            dest_ip=_text(payload.get("dest_ip")),
             dest_port=payload.get("dest_port"),
-            proto=payload.get("proto"),
-            app_proto=payload.get("app_proto"),
-            ingress=payload.get("in_iface"),
+            proto=_text(payload.get("proto")),
+            app_proto=_text(payload.get("app_proto")),
+            ingress=_text(payload.get("in_iface")),
             alert=alert,
             payload=payload,
         )
@@ -256,18 +256,31 @@ def store_event(db, ev: ParsedEvent, raw_json: str) -> int | None:
             alert_data = dict(record)
             alert_data.update(
                 {
-                    "signature": ev.alert.get("signature"),
+                    "signature": _text(ev.alert.get("signature")),
                     "signature_id": _safe_int(ev.alert.get("signature_id")),
-                    "signature_rev": _safe_int(ev.alert.get("revision")),
-                    "category": ev.alert.get("category"),
+                    "signature_rev": _safe_int(ev.alert.get("rev", ev.alert.get("revision"))),
+                    "category": _text(ev.alert.get("category")),
                     "severity": _safe_int(ev.alert.get("severity")),
                     # NOTE: action == "allowed" means Suricata *logged* the alert
                     # while the packet was allowed through. It does NOT mean the
                     # traffic was blocked, and must never be reported as blocked.
-                    "action": ev.alert.get("action"),
+                    "action": _text(ev.alert.get("action")),
                     "metadata": ev.alert.get("metadata"),
                 }
             )
+            alert_data["generator_id"] = _safe_int(ev.alert.get("gid"))
+            host = ev.payload.get("host")
+            alert_data["sensor"] = _text(ev.payload.get("sensor_name")) or _text(
+                host.get("hostname") if isinstance(host, dict) else host)
+            # EVE can encode an unsigned 64-bit flow ID. SQLite INTEGER is signed.
+            # Keep the exact unsigned identifier for grouping alongside the raw record.
+            raw_flow = ev.payload.get("flow_id")
+            if isinstance(raw_flow, (str, int)) and not isinstance(raw_flow, bool):
+                digits = str(raw_flow)
+                if len(digits) <= 20 and digits.isascii() and digits.isdigit() and int(digits) < 2**64:
+                    alert_data["flow_identity"] = str(int(digits))
+            alert_data["direction"] = _text(ev.payload.get("direction"))
+            alert_data["community_id"] = _text(ev.payload.get("community_id"))
             db.insert_alert(event_id, alert_data)
         for ip in (ev.src_ip, ev.dest_ip):
             if ip:
@@ -275,8 +288,13 @@ def store_event(db, ev: ParsedEvent, raw_json: str) -> int | None:
         return event_id
 
 
+def _text(value):
+    return value if isinstance(value, str) else None
+
+
 def _safe_int(value) -> int | None:
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        number = int(value) if isinstance(value, (str, int)) and not isinstance(value, bool) else -1
+        return number if 0 <= number <= 2**63 - 1 else None
+    except (TypeError, ValueError, OverflowError):
         return None

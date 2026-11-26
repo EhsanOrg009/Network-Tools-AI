@@ -28,7 +28,8 @@ it("logs in through the backend, retains every navigation route, and logs out wi
   await screen.findByRole("switch");
   expect(getToken()).toBe("test-admin-token");
   const nav = screen.getByRole("navigation", { name: "ناوبری اصلی" });
-  expect(nav.querySelectorAll("a")).toHaveLength(10);
+  expect(nav.querySelectorAll("a")).toHaveLength(11);
+  expect(screen.getByRole("link", { name: "گروه‌ها و رخدادها" })).toHaveAttribute("href", "/dashboard/intelligence");
   expect(screen.getByRole("link", { name: "مرکز امنیت" })).toHaveAttribute("aria-current", "page");
   fireEvent.click(screen.getByRole("button", { name: "تغییر پوسته" }));
   await waitFor(() => expect(document.documentElement).toHaveAttribute("data-theme", "light"));

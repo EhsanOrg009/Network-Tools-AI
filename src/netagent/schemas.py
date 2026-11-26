@@ -38,12 +38,14 @@ class ParsedEvent(BaseModel):
 
     @field_validator("flow_id", "src_port", "dest_port", mode="before")
     @classmethod
-    def _coerce_int(cls, v: Any) -> int | None:
+    def _coerce_int(cls, v: Any, info) -> int | None:
         if v in (None, ""):
             return None
         try:
-            return int(v)
-        except (TypeError, ValueError):
+            number = int(v) if isinstance(v, (int, str)) and not isinstance(v, bool) else -1
+            maximum = 2**63 - 1 if info.field_name == "flow_id" else 65535
+            return number if 0 <= number <= maximum else None
+        except (TypeError, ValueError, OverflowError):
             return None
 
 

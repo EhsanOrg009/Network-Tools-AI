@@ -689,7 +689,7 @@ def ai_activity_summary(
 def list_ai_activity(
     request: Request,
     task_type: str | None = Query(
-        None, description="فیلتر نوع کار: alert_analysis یا alert_analysis_batch یا investigation."
+        None, description="فیلتر نوع کار مانند alert_analysis، alert_analysis_batch، event_intelligence یا investigation."
     ),
     status: str | None = Query(
         None, description="فیلتر وضعیت: RUNNING یا COMPLETED یا FAILED یا TIMEOUT."

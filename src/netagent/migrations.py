@@ -373,6 +373,11 @@ def _endpoint_metric_observations(connection):
 MIGRATIONS["013_endpoint_metric_observations"] = _endpoint_metric_observations
 
 
+from netagent.services.intelligence.schema import migrate as _event_intelligence
+
+MIGRATIONS["014_event_intelligence"] = _event_intelligence
+
+
 def apply_migrations(connection):
     for name, sql in sorted(MIGRATIONS.items()):
         if connection.execute("SELECT 1 FROM meta WHERE key = ?", (f"migration:{name}",)).fetchone():

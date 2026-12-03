@@ -151,8 +151,10 @@ def ingest_inventory(
         raise ValueError("collected_at_epoch is in the future")
 
     with db.transaction():
-        inventory = payload.model_dump(mode="json", exclude_none=False)
-        db.store_inventory(agent_id, inventory, max_history=settings.agent_inventory_history_limit)
+        inventory = payload.model_dump(mode="json", exclude={"delivery_id"})
+        collected_epoch = payload.collected_at_epoch if payload.delivery_id else None
+        db.store_inventory(agent_id, inventory, max_history=settings.agent_inventory_history_limit,
+                           collected_epoch=collected_epoch)
 
         excluded_ifaces = {i.lower() for i in settings.discovery_excluded_interface_list}
         observations = []
@@ -174,8 +176,8 @@ def ingest_inventory(
                     "connected": (iface.status or "up") == "up",
                 })
         if observations:
-            db.record_network_observations(agent_id, observations)
-        if claimed_ips:
+            db.record_network_observations(agent_id, observations, observed_epoch=collected_epoch)
+        if claimed_ips and not payload.delivery_id:
             db.agent_heartbeat(agent_id, claimed_ips=claimed_ips)
 
     return {

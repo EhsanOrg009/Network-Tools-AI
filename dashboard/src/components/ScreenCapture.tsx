@@ -1,15 +1,5 @@
-/**
- * Screenshot on demand (Phase-1 of Remote Screen): request a one-shot,
- * signed capture from the agent and display the returned PNG.
- * - Server gate: ALLOW_ADMIN_SCREENSHOT + TASK_SIGNING_KEY
- * - Agent gate: --allow-screenshot (explicit local opt-in)
- * - No persistent storage: the image lives in the bounded task result.
- * Live streaming is deliberately NOT implemented yet (separate protocol +
- * security review); this is the audited on-demand path only.
- */
-
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "../lib/api";
+import { api, ApiError, getToken } from "../lib/api";
 import { faNum } from "../lib/format";
 import { Card } from "./ui";
 
@@ -18,94 +8,100 @@ type Phase = "idle" | "requested" | "running" | "done" | "error";
 export default function ScreenCapture({ agentId }: { agentId: string }) {
   const [phase, setPhase] = useState<Phase>("idle");
   const [message, setMessage] = useState<string | null>(null);
-  const [imageUrl, setImageUrl] = useState<string | null>(null);
-  const [meta, setMeta] = useState<{ size: number; tool?: string; at: string } | null>(null);
-  const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const version = useRef(0);
-  const imageRef = useRef<string | null>(null);
-  const imageRequest = useRef<AbortController | null>(null);
+  const [image, setImage] = useState<{ url: string; bytes: number } | null>(null);
+  const active = useRef<AbortController | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout>>();
+  const imageUrl = useRef<string>();
 
   useEffect(() => {
-    setPhase("idle"); setImageUrl(null); setMeta(null); setMessage(null);
+    setPhase("idle");
+    setImage(null);
+    setMessage(null);
     return () => {
-      version.current++;
-      if (pollTimer.current) clearTimeout(pollTimer.current);
-      imageRequest.current?.abort();
-      if (imageRef.current) URL.revokeObjectURL(imageRef.current);
-      imageRef.current = null;
+      active.current?.abort();
+      active.current = null;
+      clearTimeout(timer.current);
+      if (imageUrl.current) URL.revokeObjectURL(imageUrl.current);
+      imageUrl.current = undefined;
     };
   }, [agentId]);
-
-  const stopPolling = () => { if (pollTimer.current) clearTimeout(pollTimer.current); };
-
-  const fetchImage = useCallback(async (taskId: string, current: number) => {
-    const controller = new AbortController();
-    imageRequest.current = controller;
-    const res = await fetch(`/api/admin/v1/agents/${agentId}/screenshot/${taskId}`, {
-      signal: controller.signal,
-      headers: { Authorization: `Bearer ${localStorage.getItem("netagent.admin_token") ?? ""}` },
-    });
-    if (!res.ok) {
-      const detail = await res.json().catch(() => ({}));
-      throw new Error(String((detail as { detail?: string }).detail ?? `API ${res.status}`));
-    }
-    const blob = await res.blob();
-    if (current !== version.current) return;
-    const url = URL.createObjectURL(blob);
-    if (imageRef.current) URL.revokeObjectURL(imageRef.current);
-    imageRef.current = url;
-    setImageUrl(url);
-    setMeta({ size: blob.size, at: new Date().toISOString() });
-    setPhase("done");
-  }, [agentId]);
-
-  const pollTask = useCallback((taskId: string, current: number) => {
-    const tick = async () => {
-      if (current !== version.current) return;
-      try {
-        const t = await api.get<{ status: string; error: string | null }>(
-          `/api/admin/v1/tasks/${taskId}`,
-        );
-        if (current !== version.current) return;
-        if (t.status === "succeeded") {
-          await fetchImage(taskId, current);
-          return;
-        }
-        if (t.status === "failed" || t.status === "expired" || t.status === "cancelled") {
-          setPhase("error");
-          setMessage(t.error ?? `وضعیت تسک: ${t.status}`);
-          return;
-        }
-        pollTimer.current = setTimeout(tick, 2000);
-      } catch (e) {
-        if (current !== version.current) return;
-        setPhase("error");
-        setMessage(e instanceof Error ? e.message : "خطای ناشناخته");
-      }
-    };
-    void tick();
-  }, [fetchImage]);
 
   const capture = useCallback(async () => {
-    stopPolling();
-    imageRequest.current?.abort();
-    const current = ++version.current;
+    if (active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const { signal } = controller;
+    const finish = () => { if (active.current === controller) active.current = null; };
+    const failed = (error: unknown) => {
+      if (signal.aborted) return;
+      finish();
+      setPhase("error");
+      setMessage(error instanceof Error ? error.message : "خطای ناشناخته");
+    };
     setPhase("requested");
     setMessage(null);
-    try {
-      const r = await api.post<{ task_id: string; status: string }>(
-        `/api/admin/v1/agents/${agentId}/screenshot`,
-      );
-      if (current !== version.current) return;
-      setPhase("running");
-      setMessage(`تسک ${r.task_id} در صف قرار گرفت؛ منتظر اجرای عامل…`);
-      pollTask(r.task_id, current);
-    } catch (e) {
-      if (current !== version.current) return;
-      setPhase("error");
-      setMessage(e instanceof Error ? e.message.replace(/^API \d+/, "").trim() || e.message : "خطای ناشناخته");
+    if (imageUrl.current) {
+      URL.revokeObjectURL(imageUrl.current);
+      imageUrl.current = undefined;
+      setImage(null);
     }
-  }, [agentId, pollTask]);
+    try {
+      const { task_id } = await api.post<{ task_id: string }>(
+        `/api/admin/v1/agents/${agentId}/screenshot`, undefined, { signal },
+      );
+      if (signal.aborted) return;
+      setPhase("running");
+      setMessage("درخواست ثبت شد؛ در انتظار دریافت عامل…");
+      const deadline = Date.now() + 330_000;
+      let delay = 1000;
+      const tick = async () => {
+        if (signal.aborted) return;
+        if (Date.now() >= deadline) return failed(new Error("مهلت انتظار برای تصویر به پایان رسید."));
+        let status;
+        if (!document.hidden) {
+          try {
+            status = await api.get<{ status: string; error?: string }>(
+              `/api/admin/v1/tasks/${task_id}?compact=true`, { signal },
+            );
+          } catch (error) {
+            if (error instanceof ApiError && error.status > 0 && error.status < 500 && error.status !== 429) {
+              return failed(error);
+            }
+            if (!signal.aborted) setMessage("ارتباط با سرور موقتاً قطع شد؛ تلاش دوباره…");
+          }
+        }
+        if (signal.aborted) return;
+        if (status?.status === "succeeded") {
+          try {
+            const response = await fetch(`/api/admin/v1/agents/${agentId}/screenshot/${task_id}`, {
+              signal,
+              cache: "no-store",
+              headers: { Authorization: `Bearer ${getToken()}` },
+            });
+            if (!response.ok) {
+              const detail = await response.json().catch(() => ({}));
+              throw new Error(String(detail.detail ?? `API ${response.status}`));
+            }
+            const blob = await response.blob();
+            if (signal.aborted) return;
+            imageUrl.current = URL.createObjectURL(blob);
+            setImage({ url: imageUrl.current, bytes: blob.size });
+            setMessage(null);
+            setPhase("done");
+            finish();
+          } catch (error) { failed(error); }
+          return;
+        }
+        if (status && ["failed", "expired", "cancelled"].includes(status.status)) {
+          return failed(new Error(status.error ?? `وضعیت تسک ${status.status}`));
+        }
+        if (status?.status === "dispatched") setMessage("عامل تسک را دریافت کرد؛ در انتظار تصویر…");
+        timer.current = setTimeout(tick, delay);
+        delay = Math.min(4000, delay * 1.5);
+      };
+      void tick();
+    } catch (error) { failed(error); }
+  }, [agentId]);
 
   return (
     <Card
@@ -115,8 +111,7 @@ export default function ScreenCapture({ agentId }: { agentId: string }) {
       <div className="small" style={{ lineHeight: 1.9, marginBottom: 12 }}>
         درخواست یک‌باره‌ی تصویر از <b className="technical">{agentId}</b>. فقط با فعال‌بودن
         صریح قابلیت روی عامل (<code className="technical">--allow-screenshot</code>) و سرور
-        (<code className="technical">ALLOW_ADMIN_SCREENSHOT</code>). در نبود نشست گرافیکی یا
-        ابزار، خطای شفاف می‌آید — نه تصویر ساختگی. زنده‌استریم فعلاً پیاده‌سازی نشده است.
+        (<code className="technical">ALLOW_ADMIN_SCREENSHOT</code>). عامل به یک نشست گرافیکی قابل دسترس نیاز دارد.
       </div>
       <div className="row" style={{ gap: 10 }}>
         <button className="btn" disabled={phase === "requested" || phase === "running"}
@@ -131,12 +126,11 @@ export default function ScreenCapture({ agentId }: { agentId: string }) {
           {message}
         </div>
       )}
-      {imageUrl && (
+      {image && (
         <div style={{ marginTop: 12 }}>
-          <img src={imageUrl} alt="تصویر صفحه‌ی endpoint" style={{ maxWidth: "100%", borderRadius: 10, border: "1px solid var(--border)" }} />
+          <img src={image.url} alt="تصویر صفحه‌ی endpoint" style={{ maxWidth: "100%", borderRadius: 10, border: "1px solid var(--border)" }} />
           <div className="small muted" style={{ marginTop: 6 }}>
-            دریافت شد ({faNum(Math.round((meta?.size ?? 0) / 1024))} KB، {meta?.at &&
-              new Date(meta.at).toLocaleTimeString("fa-IR")}) — فقط در نتیجه‌ی همین تسک نگه‌داری می‌شود.
+            دریافت شد ({faNum(Math.round(image.bytes / 1024))} KB)
           </div>
         </div>
       )}

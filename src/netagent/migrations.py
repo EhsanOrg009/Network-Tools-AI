@@ -378,6 +378,56 @@ from netagent.services.intelligence.schema import migrate as _event_intelligence
 MIGRATIONS["014_event_intelligence"] = _event_intelligence
 
 
+MIGRATIONS["017_endpoint_task_delivery"] = """
+    ALTER TABLE console_sessions ADD COLUMN error TEXT;
+    ALTER TABLE agent_tasks ADD COLUMN duration_ms REAL;
+    ALTER TABLE agent_tasks ADD COLUMN result_metadata_json TEXT;
+    ALTER TABLE agent_tasks ADD COLUMN dispatch_poll_id TEXT;
+    ALTER TABLE agent_tasks ADD COLUMN console_session_id TEXT;
+    ALTER TABLE agent_tasks ADD COLUMN console_command_id TEXT;
+    UPDATE agent_tasks
+    SET console_session_id = json_extract(params_json, '$.session_id'),
+        console_command_id = json_extract(params_json, '$.command_id')
+    WHERE type IN ('console_session', 'console_command', 'console_terminate')
+          AND status IN ('pending', 'dispatched') AND json_valid(params_json);
+    CREATE INDEX idx_endpoint_task_due
+        ON agent_tasks(expiry_epoch, id)
+        WHERE status IN ('pending', 'dispatched') AND expiry_epoch IS NOT NULL;
+    CREATE INDEX idx_endpoint_task_pending
+        ON agent_tasks(agent_id, priority, created_epoch, id) WHERE status = 'pending';
+    CREATE INDEX idx_endpoint_task_feed
+        ON agent_tasks(agent_id, created_epoch DESC, id DESC);
+    CREATE INDEX idx_endpoint_task_recent
+        ON agent_tasks(created_epoch DESC, id DESC);
+    CREATE UNIQUE INDEX idx_endpoint_task_poll
+        ON agent_tasks(agent_id, dispatch_poll_id) WHERE dispatch_poll_id IS NOT NULL;
+    CREATE INDEX idx_endpoint_task_console
+        ON agent_tasks(console_session_id, type, status, expiry_epoch)
+        WHERE console_session_id IS NOT NULL;
+    CREATE INDEX idx_console_session_agent_recent
+        ON console_sessions(agent_id, created_epoch DESC);
+
+    CREATE TABLE agent_screenshot_artifacts (
+        task_id TEXT PRIMARY KEY REFERENCES agent_tasks(id) ON DELETE CASCADE,
+        png BLOB NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        created_epoch REAL NOT NULL
+    );
+    CREATE INDEX idx_screenshot_artifact_created ON agent_screenshot_artifacts(created_epoch);
+
+    CREATE TABLE agent_snapshot_receipts (
+        id INTEGER PRIMARY KEY,
+        agent_id TEXT NOT NULL REFERENCES endpoint_agents(id),
+        kind TEXT NOT NULL,
+        delivery_id TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        summary_json TEXT NOT NULL,
+        UNIQUE(agent_id, kind, delivery_id)
+    );
+    CREATE INDEX idx_endpoint_snapshot_receipt_age ON agent_snapshot_receipts(agent_id, kind, id DESC);
+"""
+
+
 def apply_migrations(connection):
     for name, sql in sorted(MIGRATIONS.items()):
         if connection.execute("SELECT 1 FROM meta WHERE key = ?", (f"migration:{name}",)).fetchone():

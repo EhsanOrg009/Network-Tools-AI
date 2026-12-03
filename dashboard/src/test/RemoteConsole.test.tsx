@@ -44,3 +44,22 @@ it.each([404, 410])("clears an already missing or expired session after terminat
   expect(screen.getByRole("textbox")).toBeDisabled();
   expect(screen.getByText("نشست کنسول بسته شد.")).toBeInTheDocument();
 });
+
+it("submits one command, uses its server sequence, and renders terminal output", async () => {
+  await connect();
+  const command = {
+    id: "cmd_test", session_id: "session_test", seq: 1, code: "print(42)", status: "queued",
+    stdout: "", stderr: "", result_repr: null, error: null,
+  };
+  vi.mocked(api.post).mockResolvedValueOnce(command);
+  vi.mocked(api.get).mockResolvedValue({
+    session, commands: [{ ...command, status: "completed", stdout: "42\n" }],
+  });
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: command.code } });
+  const send = screen.getByRole("button", { name: /اجرا/ });
+  fireEvent.click(send);
+  fireEvent.click(send);
+  await waitFor(() => expect(document.querySelector(".terminal-out")?.textContent).toContain("42"));
+  expect(vi.mocked(api.post).mock.calls.filter(([route]) => route.endsWith("/commands"))).toHaveLength(1);
+  expect(api.get).toHaveBeenCalledWith(expect.stringContaining("after_seq=0"), { signal: expect.any(AbortSignal) });
+});

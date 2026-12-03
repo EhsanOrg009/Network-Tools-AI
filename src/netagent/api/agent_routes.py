@@ -12,6 +12,8 @@ illustrative only — they are not runtime data of any particular machine.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from typing import Any
 
@@ -31,13 +33,13 @@ from netagent.schemas import (
     TaskResultRequest,
     TrafficSampleRequest,
 )
+from netagent.security import canonical_json
 from netagent.security import verify_admin_token  # noqa: F401 (re-exported for tests)
 from netagent.services import agents as agent_service
 from netagent.services import tasks as task_service
 from netagent.services.agents import (
     AgentAuthError,
     EnrollmentError,
-    agent_public_view,
     authenticate_agent,
     enroll_agent,
     ingest_inventory,
@@ -213,23 +215,26 @@ def heartbeat(
     )
     if not ok:
         raise HTTPException(status_code=403, detail="agent credential is revoked")
-    latest = db.get_latest_inventory(agent["id"])
-    inventory_due = latest is None or (
-        time.time() - _iso_to_epoch(latest.get("collected_at")) >
-        settings.agent_inventory_interval_seconds
-    )
+    inventory_due = time.time() - _iso_to_epoch(agent.get("latest_inventory_at")) > settings.agent_inventory_interval_seconds
     metric_policy = request.app.state.scheduler.endpoint_policy(agent["id"])
+    from netagent.services.signing import key_id
+    signing_enabled = bool((settings.task_signing_key or "").strip())
     return {
         "accepted": True,
-        "agent_status": agent_public_view(db.get_agent(agent["id"]) or {}, settings)["status"],
+        "agent_status": "active",
         "server_time_epoch": time.time(),
         "heartbeat_interval_seconds": settings.agent_heartbeat_interval_seconds,
         "inventory_due": inventory_due,
+        "snapshot_receipts": True,
+        "traffic_enabled": settings.traffic_monitoring_enabled,
+        "inventory_interval_seconds": settings.agent_inventory_interval_seconds,
         "metrics_enabled": settings.agent_metrics_enabled,
         "metrics_interval_seconds": settings.agent_metrics_interval_seconds,
         "max_metric_payload_bytes": settings.metric_max_payload_bytes,
         "max_task_result_bytes": settings.agent_max_task_result_bytes,
         "task_signing_protocol": 2,
+        "task_signing_key_id": key_id(settings) if signing_enabled else None,
+        "screenshot_max_bytes": settings.screenshot_max_bytes,
         "control_only_polling": True,
         **metric_policy,
     }
@@ -246,9 +251,10 @@ def signing_key(request: Request, authorization: str | None = Header(default=Non
     agent = _agent_or_error(request, authorization)
     if not settings.task_signing_key:
         raise HTTPException(status_code=403, detail="امضای تسک غیرفعال است.")
-    from netagent.services.signing import agent_key, key_id
+    from netagent.services.signing import agent_credential
+    key, version_id = agent_credential(settings, agent["id"])
     return JSONResponse({"protocol_version": 2, "algorithm": "HMAC-SHA256", "agent_id": agent["id"],
-                         "key_id": key_id(settings), "key": agent_key(settings, agent["id"])},
+                         "key_id": version_id, "key": key},
                         headers={"Cache-Control": "no-store"})
 
 
@@ -330,7 +336,8 @@ def register(
     _registration_limiter.max_events = settings.registration_rate_limit_per_hour
     if not _registration_limiter.allow(_client_ip(request)):
         raise HTTPException(status_code=429,
-                            detail="تعداد درخواست‌های ثبت‌نام از این IP بیش از حد مجاز است.")
+                            detail="تعداد درخواست‌های ثبت‌نام از این IP بیش از حد مجاز است.",
+                            headers={"Retry-After": str(int(_registration_limiter.window))})
     try:
         stored = register_request(
             db, settings,
@@ -400,14 +407,35 @@ def claim(
     db, settings = _ctx(request)
     if not _claim_limiter.allow(_client_ip(request)):
         raise HTTPException(status_code=429,
-                            detail="تعداد درخواست‌ها از این IP بیش از حد مجاز است.")
+                            detail="تعداد درخواست‌ها از این IP بیش از حد مجاز است.",
+                            headers={"Retry-After": str(int(_claim_limiter.window))})
     try:
-        result = claim_request(db, settings, request_id=request_id, identity_key=body.identity_key)
+        result = claim_request(db, settings, request_id=request_id, identity_key=body.identity_key,
+                               credential_hash=body.credential_hash)
     except ClaimError as exc:
         message = str(exc)
         status = 404 if "یافت نشد" in message else 403
         raise HTTPException(status_code=status, detail=message) from exc
     return result
+
+
+def _persist_snapshot(db, agent_id, kind, body, persist):
+    if not body.delivery_id:
+        return persist()
+    if body.collected_at_epoch is None:
+        raise HTTPException(status_code=422, detail="collected_at_epoch is required for a snapshot delivery")
+    digest = hashlib.sha256(canonical_json(body.model_dump(mode="json"))).hexdigest()
+    with db.transaction():
+        receipt = db.get_snapshot_receipt(agent_id, kind, body.delivery_id)
+        if receipt:
+            if receipt["digest"] != digest:
+                raise HTTPException(status_code=409, detail="snapshot delivery id was used with different content")
+            result = json.loads(receipt["summary_json"])
+        else:
+            result = persist()
+            db.record_snapshot_receipt(agent_id, kind, body.delivery_id, digest, result)
+    return {**result, "ack": {"status": "stored", "agent_id": agent_id, "kind": kind,
+                              "delivery_id": body.delivery_id}}
 
 
 @router.post(
@@ -446,7 +474,8 @@ def inventory(
     db, settings = _ctx(request)
     agent = _agent_or_error(request, authorization)
     try:
-        summary = ingest_inventory(db, settings, agent["id"], body)
+        summary = _persist_snapshot(db, agent["id"], "inventory", body,
+                                    lambda: ingest_inventory(db, settings, agent["id"], body))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     summary["server_time_epoch"] = time.time()
@@ -484,8 +513,12 @@ def traffic(
     db, settings = _ctx(request)
     agent = _agent_or_error(request, authorization)
     if not settings.traffic_monitoring_enabled:
+        if body.delivery_id:
+            raise HTTPException(status_code=503, detail="traffic monitoring disabled", headers={"Retry-After": "60"})
         return {"stored": 0, "detail": "traffic monitoring disabled on server",
                 "server_time_epoch": time.time()}
+    if body.collected_at_epoch is not None and body.collected_at_epoch > time.time() + 300:
+        raise HTTPException(status_code=422, detail="collected_at_epoch is in the future")
     samples = [
         {
             "interface": iface.interface,
@@ -499,8 +532,10 @@ def traffic(
     conns = [c.model_dump() for c in body.connections[: settings.traffic_max_connections_per_sample]]
     if samples and conns:
         samples[0]["connections"] = conns
-    result = db.insert_traffic_samples(
-        agent["id"], samples, retention=settings.traffic_retention_samples_per_agent,
+    result = _persist_snapshot(
+        db, agent["id"], "traffic", body,
+        lambda: db.insert_traffic_samples(agent["id"], samples, retention=settings.traffic_retention_samples_per_agent,
+                                          collected_epoch=body.collected_at_epoch if body.delivery_id else None),
     )
     result["server_time_epoch"] = time.time()
     return result
@@ -638,6 +673,12 @@ def agent_status(
 def next_task(
     request: Request,
     control_only: bool = Query(default=False, description="فقط پیام لغو نشست؛ برای حفظ کنترل هنگام اجرای کار طولانی."),
+    signing_key_id: str | None = Query(None, pattern=r"^(none|[0-9a-f]{16})$",
+        description="نسخهٔ کلید دریافت‌شده توسط عامل؛ none یعنی تسک امضاشده قابل دریافت نیست."),
+    poll_id: str | None = Query(None, pattern=r"^[0-9a-f]{32}$",
+        description="شناسهٔ پایدار دریافت تسک؛ برای تکرار درخواست پس از قطع ارتباط."),
+    prefer_diagnostic: bool = Query(False, description="اولویت موقت تسک‌های تشخیصی برای جلوگیری از گرسنگی صف."),
+    accept_screenshot: bool = Query(True, description="فضای کافی عامل برای نتیجهٔ تصویر صفحه."),
     authorization: str | None = Header(
         default=None,
         description=(
@@ -649,7 +690,11 @@ def next_task(
     db, settings = _ctx(request)
     agent = _agent_or_error(request, authorization)
     supported = list(agent.get("capabilities") or [])
-    message = task_service.dispatch_task(db, settings, agent, supported_types=supported, control_only=control_only)
+    message = task_service.dispatch_task(
+        db, settings, agent, supported_types=supported, control_only=control_only,
+        signing_key_id=signing_key_id, poll_id=poll_id, prefer_diagnostic=prefer_diagnostic,
+        accept_screenshot=accept_screenshot,
+    )
     return {"task": message, "server_time_epoch": time.time()}
 
 
@@ -707,17 +752,20 @@ def task_result(
     db, settings = _ctx(request)
     agent = _agent_or_error(request, authorization)
     try:
+        prepared = task_service.prepare_agent_result(
+            db, settings, agent=agent, task_id=task_id, ok=body.ok, result=body.result,
+            error=body.error, result_id=body.result_id, duration_ms=body.duration_ms,
+        )
         with db.transaction():
             updated = task_service.complete_task_from_agent(
-                db, settings, agent=agent, task_id=task_id, ok=body.ok,
-                result=body.result, error=body.error, result_id=body.result_id,
+                db, settings, agent=agent, task_id=task_id, prepared=prepared, result_id=body.result_id,
             )
             if updated.get("accepted") is False:
                 return JSONResponse(status_code=409, content=updated)
             if not updated.get("duplicate") and updated.get("delivery_disposition") != "late":
                 from netagent.services import console as console_service
                 if updated.get("type", "").startswith("console"):
-                    console_service.apply_agent_result(db, settings, task=updated, result=body.result)
+                    console_service.apply_agent_result(db, settings, task=updated, result=prepared.result)
                 elif updated.get("type") == "admin_python_script":
                     db.record_audit(actor="agent", action="admin_script.completed", target=agent["id"],
                                     detail={"task_id": task_id, "ok": body.ok, "duration_ms": body.duration_ms})
@@ -731,5 +779,6 @@ def task_result(
     except task_service.TaskError as exc:
         message = str(exc)
         status = (404 if "not found" in message else 403 if "another agent" in message
-                  else 409 if "idempotency conflict" in message else 400)
-        raise HTTPException(status_code=status, detail=message) from exc
+                  else 409 if "idempotency conflict" in message else 503 if "storage is at capacity" in message else 400)
+        raise HTTPException(status_code=status, detail=message,
+                            headers={"Retry-After": "30"} if status == 503 else None) from exc

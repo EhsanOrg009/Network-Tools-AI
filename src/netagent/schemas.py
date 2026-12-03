@@ -316,7 +316,8 @@ class InventoryRequest(BaseModel):
 
     model_config = {"extra": "ignore"}
 
-    collected_at_epoch: float | None = Field(default=None, description="زمان جمع‌آوری در دستگاه (epoch).")
+    delivery_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{16,128}$")
+    collected_at_epoch: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     hostname: str | None = Field(default=None, max_length=255)
     platform: EndpointPlatformInfo = Field(default_factory=EndpointPlatformInfo)
     boot_time_epoch: float | None = Field(default=None, description="زمان بوت دستگاه در صورت دسترس‌پذیری.")
@@ -360,7 +361,7 @@ class TaskResultRequest(BaseModel):
     ok: bool = Field(description="موفق بودن اجرا؛ خطاهای ساختاریافته در result هم می‌آیند.")
     result: dict[str, Any] | None = Field(default=None, description="نتیجه‌ی ساختاریافته (محدود به سقف بایت).")
     error: str | None = Field(default=None, max_length=1000)
-    duration_ms: float | None = None
+    duration_ms: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     started_at_epoch: float | None = None
     finished_at_epoch: float | None = None
 
@@ -490,6 +491,11 @@ class ClaimRequest(BaseModel):
         description="کلید هویت تصادفی عامل — صرفاً برای تطبیق هش؛ فقط یک‌بار در پاسخ APPROVED اعتبارنامه صادر می‌شود.",
     )
 
+    credential_hash: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$",
+        description="هش اعتبارنامهٔ آماده‌شده توسط عامل برای بازیابی امن پس از قطع ارتباط.",
+    )
+
 
 # ---------------------------------------------------------------------------
 # Endpoint traffic monitoring (v6)
@@ -533,7 +539,8 @@ class TrafficSampleRequest(BaseModel):
         }
     }
 
-    collected_at_epoch: float | None = Field(default=None)
+    delivery_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{16,128}$")
+    collected_at_epoch: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     interfaces: list[TrafficInterfaceSample] = Field(
         default_factory=list, description="حداکثر ۲۰ رابط؛ نمونه‌های بیشتر رد می‌شوند."
     )
@@ -710,6 +717,7 @@ class RetentionPolicyRequest(BaseModel):
     )
     keep_metric_samples_days: int | None = Field(default=30, ge=1, le=3650, description="روزهای نگه‌داری نمونه‌های متریک؛ null یعنی حذف غیرفعال")
     keep_finished_background_jobs_days: int | None = Field(default=14, ge=1, le=3650, description="روزهای نگه‌داری کارهای عملیاتی خاتمه‌یافته؛ شواهد تحقیقی محفوظ‌اند")
+    keep_screenshot_artifacts_days: int | None = Field(default=None, ge=1, le=3650)
     keep_ai_activity_records: int | None = Field(default=1000, ge=1, le=10000, description="سقف فعالیت‌های عملیاتی پایان‌یافته؛ تحلیل امنیتی و فعالیت زنده محفوظ‌اند")
     batch_size: int = Field(default=500, ge=1, le=2000, description="حداکثر ردیف حذف در هر دسته")
     max_batches: int = Field(default=1, ge=1, le=10, description="حداکثر دسته برای هر گروه داده در یک درخواست")

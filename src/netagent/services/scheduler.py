@@ -472,12 +472,29 @@ class MonitoringScheduler:
     # -- Background loop lifecycle ---------------------------------------------
 
     def _loop(self) -> None:
+        next_endpoint_sweep = next_schedules = 0.0
         while not self._stop.is_set():
-            try:
-                self.run_due_schedules()
-            except Exception:
-                log.exception("unexpected scheduler error in background loop")
-            self._stop.wait(self.settings.monitoring_scheduler_poll_seconds)
+            if time.monotonic() >= next_endpoint_sweep:
+                try:
+                    started = time.perf_counter()
+                    expired = self.db.expire_due_tasks()
+                    from netagent.services.console import sweep
+                    sessions = sweep(self.db)
+                    log.debug("endpoint housekeeping expired_tasks=%s expired_sessions=%s duration_ms=%.2f",
+                              expired, sessions, (time.perf_counter() - started) * 1000)
+                except Exception:
+                    log.exception("endpoint housekeeping failed")
+                next_endpoint_sweep = time.monotonic() + 5
+            if self.settings.monitoring_scheduler_enabled and time.monotonic() >= next_schedules:
+                try:
+                    self.run_due_schedules()
+                except Exception:
+                    log.exception("unexpected scheduler error in background loop")
+                next_schedules = time.monotonic() + self.settings.monitoring_scheduler_poll_seconds
+            deadline = next_endpoint_sweep
+            if self.settings.monitoring_scheduler_enabled:
+                deadline = min(deadline, next_schedules)
+            self._stop.wait(max(0, deadline - time.monotonic()))
 
     def start(self) -> None:
         with self._lock:
@@ -485,7 +502,7 @@ class MonitoringScheduler:
                 return
             if self._in_flight:
                 raise RuntimeError("previous collectors have not stopped")
-            if not self._recovered:
+            if self.settings.monitoring_scheduler_enabled and not self._recovered:
                 with self.db.transaction():
                     self.db._conn.execute(
                         "UPDATE metric_schedules SET run_token=NULL, last_run_status='interrupted', "

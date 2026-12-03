@@ -32,11 +32,15 @@ from __future__ import annotations
 import argparse
 import ast
 import base64
+import binascii
 import ctypes
+import errno
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
+import logging
 import math
 import os
 import platform
@@ -57,12 +61,19 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 AGENT_VERSION = "1.1.0"
 STATE_DEFAULT = Path(os.path.expanduser("~/.netagent_endpoint_state.json"))
+LOG = logging.getLogger("netagent.endpoint")
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_SCREENSHOT_BYTES = 6 * 1024 * 1024
+RESULT_RESERVATION_BYTES = 4 * ((MAX_SCREENSHOT_BYTES + 2) // 3) + 64 * 1024
+NORMAL_RESULT_RESERVATION_BYTES = 256 * 1024 + 8 * 1024
 MAX_EXECUTED_TASK_MEMORY = 200
 IS_WINDOWS = platform.system().lower().startswith("win")
 
@@ -99,16 +110,24 @@ class State:
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(self.data, ensure_ascii=False, indent=2)
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
-                                         prefix=self.path.name + ".", delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
+        temporary = None
         try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                             prefix=self.path.name + ".", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
             os.replace(temporary, self.path)
+            if os.name == "posix":
+                fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
         finally:
-            temporary.unlink(missing_ok=True)
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     # convenience accessors ---------------------------------------------------
 
@@ -142,14 +161,7 @@ class ResultSpool:
     """
 
     def __init__(self, state_path: Path, max_pending=128, max_bytes=64 * 1024 * 1024):
-        self.directory = state_path.with_name(state_path.name + ".spool")
-        if self.directory.is_symlink():
-            raise ValueError("spool directory must not be a symlink")
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if os.name == "posix":
-            if self.directory.stat().st_uid != os.getuid():
-                raise PermissionError("spool must belong to the agent service account")
-            self.directory.chmod(0o700)
+        self.directory = self.prepare_directory(state_path)
         self.path = self.directory / "results.sqlite3"
         if self.path.is_symlink():
             raise ValueError("spool database must not be a symlink")
@@ -182,46 +194,122 @@ class ResultSpool:
                 delivery_status TEXT NOT NULL DEFAULT 'pending',
                 next_retry_epoch REAL NOT NULL DEFAULT 0, last_error TEXT
             );
+            CREATE TABLE IF NOT EXISTS snapshot_outbox (
+                delivery_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL, created_epoch REAL NOT NULL,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                delivery_status TEXT NOT NULL DEFAULT 'pending',
+                next_retry_epoch REAL NOT NULL DEFAULT 0, last_error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS snapshot_outbox_age ON snapshot_outbox(agent_id, kind, created_epoch);
         """)
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(results)")}
+        execution_columns = {row[1] for row in self.db.execute("PRAGMA table_info(executions)")}
+        with self.db:
+            if "reserved_bytes" not in execution_columns:
+                self.db.execute(f"ALTER TABLE executions ADD COLUMN reserved_bytes INTEGER NOT NULL DEFAULT {RESULT_RESERVATION_BYTES}")
+            if "lane" not in columns:
+                self.db.execute("ALTER TABLE results ADD COLUMN lane TEXT NOT NULL DEFAULT 'results'")
+                self.db.execute("UPDATE results SET lane='screenshots' "
+                                "WHERE json_type(payload_json, '$.result.data_base64')='text'")
+            self.db.execute("CREATE INDEX IF NOT EXISTS results_due ON results(agent_id, lane, next_retry_epoch)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS metric_outbox_due ON metric_outbox(agent_id, next_retry_epoch)")
         self.max_pending, self.max_bytes = max_pending, max_bytes
+        page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
+        pages = self.db.execute("PRAGMA page_count").fetchone()[0]
+        page_budget = max(pages, (self.max_bytes + 16 * 1024 * 1024) // page_size)
+        self.db.execute(f"PRAGMA max_page_count={page_budget}")
 
-    def has_capacity(self):
+
+    @staticmethod
+    def prepare_directory(state_path: Path) -> Path:
+        directory = state_path.with_name(state_path.name + ".spool")
+        if directory.is_symlink():
+            raise ValueError("spool directory must not be a symlink")
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name == "posix":
+            if directory.stat().st_uid != os.getuid():
+                raise PermissionError("spool must belong to the agent service account")
+            directory.chmod(0o700)
+        return directory
+
+    def _usage(self):
+        pending, size = self.db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM "
+            "(SELECT payload_json FROM results UNION ALL SELECT payload_json FROM metric_outbox "
+            "UNION ALL SELECT payload_json FROM snapshot_outbox)"
+        ).fetchone()
+        running, reserved = self.db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(reserved_bytes),0) FROM executions WHERE status='RUNNING'"
+        ).fetchone()
+        return pending + running, size + reserved
+
+    def has_capacity(self, reserve=RESULT_RESERVATION_BYTES, *, control=False):
+        # Keep a small part of the same bounded outbox available for stopping
+        # existing console work when large captures or telemetry fill it.
+        control_slots = min(2, self.max_pending // 8)
+        control_bytes = control_slots * NORMAL_RESULT_RESERVATION_BYTES
         with self.lock:
-            pending, size = self.db.execute(
-                "SELECT count(*), coalesce(sum(length(CAST(payload_json AS BLOB))),0) FROM "
-                "(SELECT payload_json FROM results UNION ALL SELECT payload_json FROM metric_outbox)"
-            ).fetchone()
-            running = self.db.execute("SELECT count(*) FROM executions WHERE status='RUNNING'").fetchone()[0]
-            return pending + running < self.max_pending and size + (running + 1) * 8 * 1024 * 1024 <= self.max_bytes
+            slots, size = self._usage()
+            return (slots < self.max_pending - (0 if control else control_slots)
+                    and size + reserve <= self.max_bytes - (0 if control else control_bytes))
 
-    def begin(self, task_id, agent_id, expires_epoch=None):
+    def has_screenshot_capacity(self):
+        with self.lock:
+            queued = self.db.execute("SELECT COUNT(*) FROM results WHERE lane='screenshots'").fetchone()[0]
+            running = self.db.execute(
+                "SELECT COUNT(*) FROM executions WHERE status='RUNNING' AND reserved_bytes>?",
+                (NORMAL_RESULT_RESERVATION_BYTES,),
+            ).fetchone()[0]
+            return queued + running < 4 and self.has_capacity()
+
+    def begin(self, task_id, agent_id, expires_epoch=None, *, reserve=RESULT_RESERVATION_BYTES, control=False):
         with self.lock, self.db:
             if self.db.execute("SELECT 1 FROM executions WHERE task_id=?", (task_id,)).fetchone():
                 return False
-            if not self.has_capacity():
+            if not self.has_capacity(reserve, control=control):
                 raise RuntimeError("result spool full; task execution paused")
-            self.db.execute("INSERT INTO executions VALUES(?,?,?,'RUNNING',?,?)",
-                            (task_id, agent_id, uuid.uuid4().hex, time.time(), expires_epoch or time.time() + 86400))
+            self.db.execute(
+                "INSERT INTO executions(task_id,agent_id,result_id,status,started_epoch,expires_epoch,reserved_bytes) "
+                "VALUES(?,?,?,'RUNNING',?,?,?)",
+                (task_id, agent_id, uuid.uuid4().hex, time.time(), expires_epoch or time.time() + 86400, reserve),
+            )
             return True
 
-    def put(self, task_id, agent_id, payload, *, max_output_bytes=256 * 1024):
-        with self.lock, self.db:
+    def put(self, task_id, agent_id, payload, *, max_output_bytes=256 * 1024, lane="results"):
+        result = json.dumps(payload.get("result") or {}, ensure_ascii=False, default=str, separators=(",", ":"))
+        if len(result.encode()) > max_output_bytes:
+            if lane == "screenshots":
+                payload = {**payload, "ok": False, "result": {}, "error": "screenshot exceeds the result spool limit"}
+                lane = "results"
+            else:
+                payload = {**payload, "result": {"truncated": True, "excerpt": result[:max_output_bytes // 8]}}
+        with self.lock:
             execution = self.db.execute("SELECT * FROM executions WHERE task_id=?", (task_id,)).fetchone()
             if execution is None:
                 self.begin(task_id, agent_id)
                 execution = self.db.execute("SELECT * FROM executions WHERE task_id=?", (task_id,)).fetchone()
             if execution["agent_id"] != agent_id:
                 raise ValueError("result belongs to another agent")
-            result = json.dumps(payload.get("result") or {}, ensure_ascii=False, default=str)
-            if len(result.encode()) > max_output_bytes:
-                payload = {**payload, "result": {"truncated": True, "excerpt": result[:max_output_bytes // 4]}}
-            payload = {**payload, "error": str(payload.get("error"))[:1000] if payload.get("error") else None,
-                       "result_id": execution["result_id"]}
-            self.db.execute("INSERT OR IGNORE INTO results(result_id, task_id, agent_id, execution_status, payload_json, created_epoch) VALUES(?,?,?,?,?,?)",
-                            (execution["result_id"], task_id, agent_id, "COMPLETED" if payload["ok"] else "FAILED",
-                             json.dumps(payload, ensure_ascii=False, default=str), time.time()))
-            self.db.execute("UPDATE executions SET status='FINISHED' WHERE task_id=?", (task_id,))
-            return execution["result_id"]
+            if execution["status"] != "RUNNING":
+                return execution["result_id"]
+        payload = {**payload, "error": str(payload.get("error"))[:1000] if payload.get("error") else None,
+                   "result_id": execution["result_id"]}
+        blob = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":"))
+        if len(blob.encode("utf-8")) > execution["reserved_bytes"]:
+            raise ValueError("task result exceeds reserved spool capacity")
+        with self.lock, self.db:
+            if not self.db.execute(
+                "UPDATE executions SET status='FINISHED' WHERE task_id=? AND status='RUNNING'", (task_id,),
+            ).rowcount:
+                return execution["result_id"]
+            self.db.execute(
+                "INSERT INTO results(result_id, task_id, agent_id, execution_status, payload_json, created_epoch, lane)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (execution["result_id"], task_id, agent_id, "COMPLETED" if payload["ok"] else "FAILED",
+                 blob, time.time(), lane),
+            )
+        return execution["result_id"]
 
     def recover_interrupted(self, agent_id):
         with self.lock:
@@ -230,23 +318,30 @@ class ResultSpool:
                 self.put(row["task_id"], agent_id, {"ok": False, "result": {"interrupted": True},
                          "error": "agent stopped during task execution; task was not re-executed"})
 
-    def due(self, agent_id, limit=8):
+    def due(self, agent_id, limit=8, lane=None):
+        lane_filter = " AND lane=?" if lane else ""
         with self.lock:
             return [dict(r) for r in self.db.execute(
-                "SELECT * FROM results WHERE agent_id=? AND next_retry_epoch <= ? ORDER BY created_epoch LIMIT ?",
-                (agent_id, time.time(), limit)).fetchall()]
+                "SELECT * FROM results WHERE agent_id=? AND next_retry_epoch<=? "
+                "AND delivery_status!='blocked'" + lane_filter + " ORDER BY created_epoch LIMIT ?",
+                (agent_id, time.time(), *((lane,) if lane else ()), limit),
+            ).fetchall()]
 
-    def failed_delivery(self, result_id, error):
-        self._defer_delivery("results", "result_id", result_id, error)
+    def failed_delivery(self, result_id, error, ceiling=300):
+        return self._defer_delivery("results", "result_id", result_id, error, ceiling)
 
-    def _defer_delivery(self, table, key, identity, error):
+    def _defer_delivery(self, table, key, identity, error, ceiling):
         with self.lock, self.db:
             row = self.db.execute(f"SELECT retry_count FROM {table} WHERE {key}=?", (identity,)).fetchone()
-            if row:
-                attempt = row[0] + 1
-                delay = min(300, 2 ** min(attempt, 9)) + random.uniform(0, 1)
-                self.db.execute(f"UPDATE {table} SET retry_count=?, delivery_status='retry', next_retry_epoch=?, last_error=? WHERE {key}=?",
-                                (attempt, time.time() + delay, str(error)[:300], identity))
+            if not row:
+                return 0, None
+            attempt = row[0] + 1
+            category = getattr(error, "category", type(error).__name__)
+            permanent = isinstance(error, ApiError) and not error.retryable and error.status not in (401, 403)
+            delay = None if permanent else retry_delay(attempt, ceiling, getattr(error, "retry_after", 0))
+            self.db.execute(f"UPDATE {table} SET retry_count=?, delivery_status=?, next_retry_epoch=?, last_error=? WHERE {key}=?",
+                            (attempt, "blocked" if permanent else "retry", time.time() + (delay or 0), category, identity))
+            return attempt, delay
 
     def put_metrics(self, agent_id, samples, *, max_payload_bytes=256 * 1024):
         """Store one immutable delivery before attempting HTTP; never expire it."""
@@ -265,7 +360,9 @@ class ResultSpool:
         if len(payload.encode("utf-8")) > min(int(max_payload_bytes), 4 * 1024 * 1024):
             raise ValueError("metric batch exceeds the server payload limit")
         with self.lock, self.db:
-            if not self.has_metrics_capacity():
+            if not self.has_metrics_capacity() or not self.has_capacity(
+                RESULT_RESERVATION_BYTES + len(payload.encode("utf-8"))
+            ):
                 raise RuntimeError("result spool full; telemetry collection paused")
             self.db.execute(
                 "INSERT INTO metric_outbox(delivery_id, agent_id, payload_json, created_epoch) VALUES(?,?,?,?)",
@@ -315,11 +412,12 @@ class ResultSpool:
             deliveries.append((identifier, agent_id, payload, collected))
         with self.lock, self.db:
             metric_count = self.db.execute("SELECT COUNT(*) FROM metric_outbox").fetchone()[0]
-            pending, payload_size = self.db.execute("SELECT COUNT(*), COALESCE(SUM(length(CAST(payload_json AS BLOB))),0) FROM "
-                                                  "(SELECT payload_json FROM results UNION ALL SELECT payload_json FROM metric_outbox)").fetchone()
-            running = self.db.execute("SELECT COUNT(*) FROM executions WHERE status='RUNNING'").fetchone()[0]
-            if (metric_count + len(deliveries) > max(1, self.max_pending//2) or pending + running + len(deliveries) > self.max_pending or
-                payload_size + sum(len(d[2].encode("utf-8")) for d in deliveries) + (running+1)*8*1024*1024 > self.max_bytes):
+            pending, payload_size = self._usage()
+            incoming = sum(len(row[2].encode("utf-8")) for row in deliveries)
+            reserve = min(2, self.max_pending // 8) * NORMAL_RESULT_RESERVATION_BYTES
+            if (metric_count + len(deliveries) > max(1, self.max_pending // 2)
+                    or pending + len(deliveries) >= self.max_pending - min(2, self.max_pending // 8)
+                    or payload_size + incoming + RESULT_RESERVATION_BYTES + reserve > self.max_bytes):
                 raise RuntimeError("result spool full; telemetry collection paused")
             self.db.executemany("INSERT INTO metric_outbox(delivery_id,agent_id,payload_json,created_epoch) VALUES(?,?,?,?)", deliveries)
         return [row[0] for row in deliveries]
@@ -328,11 +426,59 @@ class ResultSpool:
         with self.lock:
             return [dict(row) for row in self.db.execute(
                 "SELECT * FROM metric_outbox WHERE agent_id=? AND next_retry_epoch<=? "
-                "ORDER BY created_epoch, delivery_id LIMIT ?", (agent_id, time.time(), max(1, min(limit, 8))),
+                "AND delivery_status!='blocked' ORDER BY created_epoch, delivery_id LIMIT ?",
+                (agent_id, time.time(), max(1, min(limit, 8))),
             ).fetchall()]
 
-    def failed_metrics_delivery(self, delivery_id, error):
-        self._defer_delivery("metric_outbox", "delivery_id", delivery_id, error)
+    def failed_metrics_delivery(self, delivery_id, error, ceiling=300):
+        return self._defer_delivery("metric_outbox", "delivery_id", delivery_id, error, ceiling)
+
+    def has_snapshot_capacity(self, kind, extra_bytes=0):
+        limit = 8 if kind == "inventory" else 32
+        with self.lock:
+            count = self.db.execute("SELECT COUNT(*) FROM snapshot_outbox WHERE kind=?", (kind,)).fetchone()[0]
+            pending, size = self._usage()
+            control_slots = min(2, self.max_pending // 8)
+            return (count < limit and pending + 1 < self.max_pending - control_slots
+                    and size + extra_bytes + RESULT_RESERVATION_BYTES
+                    + control_slots * NORMAL_RESULT_RESERVATION_BYTES <= self.max_bytes)
+
+    def put_snapshot(self, agent_id, kind, sample):
+        delivery_id = "snap_" + uuid.uuid4().hex
+        payload = json.dumps({**sample, "delivery_id": delivery_id}, separators=(",", ":"), ensure_ascii=False,
+                             allow_nan=False)
+        size = len(payload.encode("utf-8"))
+        if size > 1024 * 1024:
+            raise ValueError("telemetry snapshot exceeds the 1 MiB limit")
+        with self.lock, self.db:
+            if not self.has_snapshot_capacity(kind, size):
+                raise RuntimeError("telemetry snapshot spool is full")
+            self.db.execute(
+                "INSERT INTO snapshot_outbox(delivery_id,agent_id,kind,payload_json,created_epoch) VALUES(?,?,?,?,?)",
+                (delivery_id, agent_id, kind, payload, time.time()),
+            )
+        return delivery_id
+
+    def due_snapshot(self, agent_id, kind):
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM snapshot_outbox WHERE agent_id=? AND kind=? AND delivery_status!='blocked' "
+                "ORDER BY created_epoch, rowid LIMIT 1", (agent_id, kind),
+            ).fetchone()
+        return dict(row) if row and row["next_retry_epoch"] <= time.time() else None
+
+    def acknowledge_snapshot(self, row, response, *, legacy=False):
+        expected = {"status": "stored", "agent_id": row["agent_id"], "kind": row["kind"],
+                    "delivery_id": row["delivery_id"]}
+        if response.get("ack") != expected and not (legacy and response.get("stored") is not None):
+            return False
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM snapshot_outbox WHERE delivery_id=? AND agent_id=?",
+                            (row["delivery_id"], row["agent_id"]))
+        return True
+
+    def failed_snapshot_delivery(self, delivery_id, error, ceiling=300):
+        return self._defer_delivery("snapshot_outbox", "delivery_id", delivery_id, error, ceiling)
 
     def acknowledge_metrics(self, row, response):
         if response.get("ack") != {"status": "stored", "agent_id": row["agent_id"], "delivery_id": row["delivery_id"]}:
@@ -364,52 +510,136 @@ class ResultSpool:
 
 
 class ApiError(RuntimeError):
-    def __init__(self, status: int, message: str):
-        super().__init__(message)
+    def __init__(self, status: int, message: str = "", *, category: str | None = None,
+                 retryable: bool | None = None, retry_after: float = 0):
         self.status = status
+        self.category = category or {
+            400: "validation", 401: "authentication", 403: "forbidden", 404: "not_found",
+            409: "conflict", 413: "payload_too_large", 422: "validation", 429: "rate_limited",
+            408: "request_timeout",
+        }.get(status, "server_error" if 500 <= status < 600 else "transport" if not status else "http_error")
+        self.retryable = (status in {0, 408, 429} or 500 <= status < 600) if retryable is None else retryable
+        self.retry_after = retry_after
+        super().__init__(message or self.category)
+
+
+def retry_delay(attempt: int, ceiling: float, retry_after: float = 0) -> float:
+    cap = min(ceiling, 2.0 ** min(attempt, 16))
+    return max(retry_after, random.uniform(cap / 2, cap))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Agent credentials and claim bodies are scoped to the configured origin.
+        return None
 
 
 class ApiClient:
     def __init__(self, server_url: str, agent_token: str | None = None,
-                 ca_bundle: str | None = None, timeout: float = 30.0):
+                 ca_bundle: str | None = None, timeout: float = 15.0):
         self.base = server_url.rstrip("/")
-        if not self.base.lower().startswith("https://") and not self.base.lower().startswith("http://"):
-            raise ValueError("server URL must start with http:// or https://")
+        parts = urlsplit(self.base)
+        if parts.scheme not in {"https", "http"} or not parts.hostname or parts.username is not None:
+            raise ValueError("use an http(s) server URL without embedded credentials")
+        if parts.query or parts.fragment:
+            raise ValueError("server URL must not contain a query or fragment")
         self.agent_token = agent_token
         self.timeout = timeout
-        if ca_bundle:
-            self._ctx = ssl.create_default_context(cafile=ca_bundle)
-        else:
-            self._ctx = ssl.create_default_context()
+        self._ctx = ssl.create_default_context(cafile=ca_bundle)
+        self._opener = urllib.request.build_opener(
+            _NoRedirect(), urllib.request.HTTPSHandler(context=self._ctx),
+        )
+
+    @staticmethod
+    def _retry_after(value: str | None) -> float:
+        if value:
+            try:
+                return max(0, min(threading.TIMEOUT_MAX, int(value)))
+            except ValueError:
+                try:
+                    return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        return 0
+
+    @staticmethod
+    def _transport_error(exc: Exception, *, reading: bool) -> ApiError:
+        wrapped = isinstance(exc, urllib.error.URLError)
+        cause = exc.reason if wrapped else exc
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            return ApiError(0, category="tls_certificate", retryable=False)
+        if isinstance(cause, ssl.SSLError):
+            return ApiError(0, category="tls_protocol", retryable=False)
+        if isinstance(cause, socket.gaierror):
+            return ApiError(0, category="dns_resolution")
+        if isinstance(cause, ConnectionRefusedError) or getattr(cause, "errno", None) in {errno.ECONNREFUSED, 10061}:
+            return ApiError(0, category="connection_refused")
+        if isinstance(cause, TimeoutError):
+            category = "read_timeout" if reading or not wrapped else "connect_timeout"
+            return ApiError(0, category=category)
+        return ApiError(0, category="connection_interrupted")
 
     def request(self, method: str, path: str, payload: dict | None = None,
                 auth: bool = True) -> dict:
-        headers = {"Content-Type": "application/json",
+        correlation = uuid.uuid4().hex
+        headers = {"Content-Type": "application/json", "X-Request-ID": correlation,
                    "User-Agent": f"netagent-endpoint/{AGENT_VERSION}"}
         if auth:
             if not self.agent_token:
-                raise ApiError(0, "no agent credential; run enroll first")
+                raise ApiError(0, category="missing_credential", retryable=False)
             headers["Authorization"] = f"Bearer {self.agent_token}"
         data = None
         if payload is not None:
-            data = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+            data = json.dumps(payload, ensure_ascii=False, default=str, separators=(",", ":")).encode("utf-8")
         req = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
+        started = time.monotonic()
+        route = path.partition("?")[0]
+        status, received, reading = 0, 0, False
+        category = "ok"
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout, context=self._ctx) as resp:
-                body = resp.read(MAX_RESPONSE_BYTES)
-        except urllib.error.HTTPError as exc:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                reading = True
+                status = resp.status
+                response_id = resp.headers.get("X-Request-ID") or ""
+                if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", response_id):
+                    correlation = response_id
+                length = resp.headers.get("Content-Length")
+                if length and length.isdecimal() and int(length) > MAX_RESPONSE_BYTES:
+                    raise ApiError(status, category="response_too_large", retryable=False)
+                body = resp.read(MAX_RESPONSE_BYTES + 1)
+                received = len(body)
+                if received > MAX_RESPONSE_BYTES:
+                    raise ApiError(status, category="response_too_large", retryable=False)
+                if length and length.isdecimal() and received != int(length):
+                    raise ApiError(status, category="incomplete_response", retryable=True)
             try:
-                body = exc.read(MAX_RESPONSE_BYTES)
-                detail = json.loads(body).get("detail", str(exc))
-            except Exception:
-                detail = str(exc)
-            raise ApiError(exc.code, str(detail)[:500]) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise ApiError(0, f"connection failed: {exc.__class__.__name__}") from exc
-        try:
-            return json.loads(body.decode("utf-8"))
-        except ValueError as exc:
-            raise ApiError(0, "server returned non-JSON response") from exc
+                result = json.loads(body)
+            except (ValueError, UnicodeError):
+                raise ApiError(status, category="invalid_json", retryable=True) from None
+            if not isinstance(result, dict):
+                raise ApiError(status, category="invalid_response_shape", retryable=True)
+            return result
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            error_headers = exc.headers or {}
+            response_id = error_headers.get("X-Request-ID") or ""
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", response_id):
+                correlation = response_id
+            error = ApiError(status, retry_after=self._retry_after(error_headers.get("Retry-After")))
+            category = error.category
+            exc.close()
+            raise error from None
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            error = self._transport_error(exc, reading=reading)
+            category = error.category
+            raise error from None
+        except ApiError as exc:
+            category = exc.category
+            raise
+        finally:
+            LOG.debug("http method=%s path=%s status=%s duration_ms=%.1f request_bytes=%s response_bytes=%s category=%s request_id=%s",
+                      method, route, status or "-", (time.monotonic() - started) * 1000,
+                      len(data or b""), received, category, correlation)
 
 
 # ---------------------------------------------------------------------------
@@ -514,10 +744,10 @@ def _safe_network(addr: str, prefix: int | None) -> tuple[str, str | None]:
 
 
 def _run_cmd(argv: list[str], timeout: float = 10.0,
-             max_bytes: int = 256 * 1024) -> tuple[int, str, str]:
+             max_bytes: int = 256 * 1024, *, env=None) -> tuple[int, str, str]:
     """Run a fixed-argument command; never shell=True; bounded output."""
     try:
-        proc = subprocess.run(argv, capture_output=True, timeout=timeout)  # noqa: S603
+        proc = subprocess.run(argv, capture_output=True, timeout=timeout, env=env)  # noqa: S603
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as exc:
         return 127, "", f"{exc.__class__.__name__}"
     out = proc.stdout.decode("utf-8", "replace")[:max_bytes]
@@ -2800,88 +3030,126 @@ _SCREENSHOT_LINUX_CANDIDATES: list[list[str]] = [
 ]
 
 
-def capture_screen(params: dict, timeout_seconds: int) -> dict:
-    """One-shot screenshot of the local (agent's own) desktop session.
+_WINDOWS_SCREENSHOT = """
+$ErrorActionPreference = 'Stop'
+if (-not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+    throw 'An interactive desktop session is required (Windows service Session 0 cannot capture it).'
+}
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+$b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+if ($b.Width -lt 1 -or $b.Height -lt 1 -or ([long]$b.Width * $b.Height) -gt 64000000) {
+    throw 'Desktop dimensions are unavailable or exceed the capture limit.'
+}
+$bitmap = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+try {
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.CopyFromScreen($b.X, $b.Y, 0, 0, $bitmap.Size)
+        $bitmap.Save($env:NETAGENT_CAPTURE_FILE, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally { $graphics.Dispose() }
+} finally { $bitmap.Dispose() }
+"""
 
-    Privacy/policy: capability must be enabled locally (--allow-screenshot);
-    on-demand only; the PNG travels once inside the signed task result and is
-    not persisted beyond the task's bounded retention.
-    """
-    import base64 as _b64
-    import os as _os
-    import tempfile as _tmp
 
+def _validate_png_chunks(png: bytes) -> None:
+    # Validate chunk boundaries and CRCs without decompressing pixels. Bound
+    # chunk count as well as bytes, including on a malformed capture.
+    cursor = 8
+    image_data = False
+    view = memoryview(png)
+    for _ in range(2048):
+        if cursor + 12 > len(png):
+            break
+        size = int.from_bytes(png[cursor:cursor + 4], "big")
+        kind = png[cursor + 4:cursor + 8]
+        end = cursor + 8 + size
+        if end + 4 > len(png) or binascii.crc32(view[cursor + 4:end]) != int.from_bytes(png[end:end + 4], "big"):
+            break
+        if kind == b"IDAT" and size:
+            image_data = True
+        if kind == b"IEND":
+            if image_data and size == 0 and end + 4 == len(png):
+                return
+            break
+        cursor = end + 4
+    raise ValueError("PNG contains incomplete or invalid image chunks")
+
+
+def _read_screen_png(path: Path, max_bytes: int) -> tuple[bytes, int, int]:
+    if path.stat().st_size > max_bytes:
+        raise ValueError(f"screenshot exceeds the {max_bytes}-byte PNG limit")
+    with path.open("rb") as stream:
+        png = stream.read(max_bytes + 1)
+    if len(png) > max_bytes:
+        raise ValueError(f"screenshot exceeds the {max_bytes}-byte PNG limit")
+    if (len(png) < 45 or png[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+            or png[-12:] != b"\x00\x00\x00\x00IEND\xaeB\x60\x82"):
+        raise ValueError("capture returned an empty or invalid PNG")
+    width, height = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+    if width < 1 or height < 1 or width * height > 64_000_000:
+        raise ValueError("screenshot dimensions exceed the capture limit or are invalid")
+    _validate_png_chunks(png)
+    return png, width, height
+
+
+def capture_screen(params: dict, timeout_seconds: int, *, max_bytes: int = MAX_SCREENSHOT_BYTES) -> dict:
+    """Capture the current local desktop as a bounded PNG."""
     started = time.monotonic()
-    timeout = max(10, int(timeout_seconds or 45))
-    if IS_WINDOWS:
-        ps = (
-            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
-            "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen;"
-            "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height;"
-            "$g = [System.Drawing.Graphics]::FromImage($bmp);"
-            "$g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size);"
-            "$ms = New-Object System.IO.MemoryStream;"
-            "$bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png);"
-            "[Convert]::ToBase64String($ms.ToArray())"
-        )
-        rc, out, err = _run_cmd(["powershell", "-NoProfile", "-NonInteractive",
-                                 "-ExecutionPolicy", "Bypass", "-Command", ps],
-                                timeout=timeout)
-        if rc != 0 or not out.strip():
-            return {"ok": False,
-                    "error": (f"no desktop session or capture failed: {err[:200] or rc}"),
-                    "platform": "windows"}
-        png = _b64.b64decode(out.strip())
-        return {"ok": True, "format": "png", "size_bytes": len(png),
-                "data_base64": _b64.b64encode(png).decode("ascii"),
-                "duration_ms": round((time.monotonic() - started) * 1000, 1)}
-
-    # Linux: try Wayland-native (grim) first when present, then X11 tools.
-    # All candidates write to an output file (grim accepts a filename), so
-    # binary data never travels through the text-decoded stdout pipe.
-    candidates = list(_SCREENSHOT_LINUX_CANDIDATES)
-    if _os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or _os.environ.get("WAYLAND_DISPLAY"):
-        candidates.insert(0, ["grim"])
-    for argv in candidates:
-        fd, path = _tmp.mkstemp(suffix=".png")
-        _os.close(fd)
+    deadline = started + max(10, int(timeout_seconds or 45))
+    name = "windows" if IS_WINDOWS else "linux"
+    error = "no screenshot tool succeeded; an accessible graphical desktop session is required"
+    with tempfile.TemporaryDirectory(prefix="netagent-screen-") as directory:
+        path = Path(directory) / "screen.png"
+        if IS_WINDOWS:
+            powershell = (_windows_system_directory() / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+                          if os.name == "nt" else Path("powershell"))
+            rc, _, failure = _run_cmd([str(powershell), "-NoProfile", "-NonInteractive", "-Command", _WINDOWS_SCREENSHOT],
+                                 timeout=max(0.1, deadline - time.monotonic()),
+                                 env={**os.environ, "NETAGENT_CAPTURE_FILE": str(path)})
+            if rc != 0:
+                error = {
+                    "FileNotFoundError": "Windows PowerShell is unavailable",
+                    "TimeoutExpired": "Windows desktop capture timed out",
+                }.get(failure, "Windows desktop capture failed; run the Agent in an unlocked interactive desktop session")
+                return {"ok": False, "platform": name, "error": error}
+            tool = "powershell"
+        else:
+            candidates = list(_SCREENSHOT_LINUX_CANDIDATES)
+            if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" or os.environ.get("WAYLAND_DISPLAY"):
+                candidates.insert(0, ["grim"])
+            for argv in candidates:
+                if time.monotonic() >= deadline:
+                    return {"ok": False, "platform": name, "error": error}
+                path.unlink(missing_ok=True)
+                rc, _, _ = _run_cmd([*argv, str(path)], timeout=max(0.1, deadline - time.monotonic()))
+                if rc == 0 and path.is_file() and path.stat().st_size:
+                    tool = argv[0]
+                    break
+            else:
+                return {"ok": False, "platform": name, "error": error}
         try:
-            rc, out, err = _run_cmd([*argv, path], timeout=timeout)
-            if rc != 0 or not _os.path.getsize(path):
-                continue
-            with open(path, "rb") as fh:
-                png = fh.read()
-            if not png.startswith(b"\x89PNG"):
-                continue
-            return {"ok": True, "format": "png", "size_bytes": len(png),
-                    "data_base64": _b64.b64encode(png).decode("ascii"),
-                    "tool": argv[0],
-                    "duration_ms": round((time.monotonic() - started) * 1000, 1)}
-        finally:
-            try:
-                _os.unlink(path)
-            except OSError:
-                pass
-    return {"ok": False,
-            "error": ("no screenshot tool available (gnome-screenshot/spectacle/"
-                      "scrot/import/grim) یا نشست گرافیکی در دسترس نیست؛ "
-                      "بدون دسترسی، تصویر ساختگی تولید نمی‌شود"),
-            "platform": "linux"}
+            png, width, height = _read_screen_png(path, max_bytes)
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "platform": name,
+                    "error": str(exc) if isinstance(exc, ValueError) else "desktop capture did not produce a readable PNG"}
+    return {"ok": True, "format": "png", "size_bytes": len(png), "width": width, "height": height,
+            "data_base64": base64.b64encode(png).decode("ascii"), "tool": tool,
+            "duration_ms": round((time.monotonic() - started) * 1000, 1)}
 
 
 # ---------------------------------------------------------------------------
 # Interactive console: persistent interpreter subprocess per session
 # ---------------------------------------------------------------------------
 
-# Bootstrap for the interpreter subprocess. Cells arrive base64-encoded, one
-# per line on stdin; results are framed with marker lines so the agent can
-# capture stdout/stderr and completion reliably. Marker bytes are chosen so
-# user output colliding with them is practically impossible.
+# Both pipes emit a delimiter after each cell. The agent waits for both
+# delimiters before publishing output, including writes without a newline.
 _CONSOLE_BOOTSTRAP = r"""
 import ast, base64, sys, traceback
 G = {"__name__": "__console__"}
+prefix = "\x02" + sys.argv[1] + " "
+out, err = sys.stdout, sys.stderr
 def _cell(b64):
-    status = "ok"
+    status, value = "ok", ""
     try:
         src = base64.b64decode(b64.encode("ascii")).decode("utf-8")
         tree = ast.parse(src, "<console>", "exec")
@@ -2889,223 +3157,224 @@ def _cell(b64):
             last = tree.body.pop()
             exec(compile(tree, "<console>", "exec"), G)
             val = eval(compile(ast.Expression(last.value), "<console>", "eval"), G)
-            sys.stdout.write("\x02CVAL " + base64.b64encode(repr(val).encode("utf-8")).decode("ascii") + "\x02\n")
+            value = base64.b64encode(repr(val)[:2000].encode("utf-8")[:2000]).decode("ascii")
         else:
             exec(compile(tree, "<console>", "exec"), G)
     except BaseException:
         status = "err"
-        traceback.print_exc()
-    sys.stdout.write("\x02CDONE " + status + "\x02\n")
-    sys.stdout.flush()
-print("\x02CREADY\x02")
-sys.stdout.flush()
+        traceback.print_exc(file=err)
+    err.write("\n" + prefix + "ERR\n")
+    err.flush()
+    out.write("\n" + prefix + "DONE " + status + " " + value + "\n")
+    out.flush()
+out.write(prefix + "READY\n")
+out.flush()
 for line in sys.stdin:
-    line = line.rstrip("\n")
-    if not line:
-        continue
-    if line == "\x02CQUIT\x02":
-        break
-    _cell(line)
+    if line.strip():
+        _cell(line)
 """
 
 
 class ConsoleSession:
-    """One interpreter subprocess; sequential cells; bounded captures."""
+    """One interpreter subprocess with a bounded capture for each pipe."""
 
-    MARKER_DONE = "\x02CDONE"
-    MARKER_VAL = "\x02CVAL"
-    MARKER_READY = "\x02CREADY"
-
-    def __init__(self, session_id: str, idle_timeout_seconds: float = 300.0):
+    def __init__(self, session_id: str, idle_timeout_seconds: float = 300.0, ttl_seconds: float | None = None):
         self.id = session_id
         self.idle_timeout = float(idle_timeout_seconds or 300.0)
+        self.expiry = time.monotonic() + float(ttl_seconds) if ttl_seconds else None
         self.proc: subprocess.Popen | None = None
         self.lock = threading.Lock()
-        self.out_lines: list[str] = []
-        self.err_text: list[str] = []
+        self._process_lock = threading.Lock()
+        self._closed = False
+        self._token = secrets.token_hex(16)
+        self._prefix = b"\x02" + self._token.encode("ascii") + b" "
+        self._output = (bytearray(), bytearray())
+        self._limits = (64 * 1024, 32 * 1024)
+        self._frames = (threading.Event(), threading.Event())
+        self._truncated = [False, False]
         self.val_repr: str | None = None
         self._status = "err"
-        self.done = threading.Event()
         self.ready = threading.Event()
         self.alive = False
         self.busy = False
-        self.last_active = time.time()
+        self.last_active = time.monotonic()
 
     def start(self) -> None:
-        self.proc = subprocess.Popen(  # noqa: S603 - fixed interpreter, no shell
-            [sys.executable, "-I", "-u", "-c", _CONSOLE_BOOTSTRAP],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        self.alive = True
-        threading.Thread(target=self._pump, args=(self.proc.stdout, self._on_out),
-                         name=f"console-{self.id[:8]}-out", daemon=True).start()
-        threading.Thread(target=self._pump, args=(self.proc.stderr, self._on_err),
-                         name=f"console-{self.id[:8]}-err", daemon=True).start()
+        with self._process_lock:
+            if self._closed:
+                return
+            self.proc = subprocess.Popen(  # noqa: S603 - fixed interpreter, no shell
+                [sys.executable, "-I", "-X", "utf8", "-u", "-c", _CONSOLE_BOOTSTRAP, self._token],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            self.alive = True
+            for index, stream in enumerate((self.proc.stdout, self.proc.stderr)):
+                threading.Thread(target=self._pump, args=(stream, index),
+                                 name=f"console-{self.id[:8]}-{index}", daemon=True).start()
 
-    @staticmethod
-    def _pump(stream, handler) -> None:
-        for raw in iter(stream.readline, b""):
-            handler(raw.decode("utf-8", "replace").rstrip("\r\n"))
-        handler(None)  # EOF
-
-    def _on_out(self, line: str | None) -> None:
-        if line is None:
+    def _pump(self, stream, index):
+        try:
+            with stream:
+                for raw in iter(lambda: stream.readline(4096), b""):
+                    if raw.startswith(self._prefix):
+                        self._read_frame(raw[len(self._prefix):].rstrip(b"\r\n"), index)
+                        continue
+                    if self.busy and not self._frames[index].is_set():
+                        remaining = self._limits[index] + 2 - len(self._output[index])
+                        self._output[index].extend(raw[:remaining])
+                        if len(raw) > remaining:
+                            self._truncated[index] = True
+        finally:
             self.alive = False
-            self.done.set()
-            return
-        if line.startswith(self.MARKER_READY):
             self.ready.set()
-        elif line.startswith(self.MARKER_VAL):
-            try:
-                self.val_repr = base64.b64decode(
-                    line[len(self.MARKER_VAL) + 1:-1].encode("ascii")
-                ).decode("utf-8")
-            except Exception:
-                self.val_repr = None
-        elif line.startswith(self.MARKER_DONE):
-            parts = line.split()
-            self._status = parts[1].strip("\x02") if len(parts) > 1 else "err"
-            self.done.set()
-        else:
-            self.out_lines.append(line)
-            if sum(len(l) for l in self.out_lines) > 96 * 1024:
-                del self.out_lines[: len(self.out_lines) // 2]
+            for done in self._frames:
+                done.set()
 
-    def _on_err(self, line: str | None) -> None:
-        if line is None:
+    def _read_frame(self, frame, index):
+        if index == 0 and frame == b"READY":
+            self.ready.set()
             return
-        self.err_text.append(line)
-        if sum(len(l) for l in self.err_text) > 32 * 1024:
-            del self.err_text[: len(self.err_text) // 2]
+        if index == 0 and frame.startswith(b"DONE "):
+            status, _, encoded = frame[5:].partition(b" ")
+            self._status = "ok" if status == b"ok" else "err"
+            self.val_repr = base64.b64decode(encoded).decode("utf-8", "replace") if encoded else None
+        elif index != 1 or frame != b"ERR":
+            return
+        if not self._truncated[index] and self._output[index].endswith(b"\n"):
+            self._output[index].pop()
+            if self._output[index].endswith(b"\r"):
+                self._output[index].pop()
+        self._frames[index].set()
 
     def execute(self, code: str, timeout_seconds: float) -> dict:
-        started = time.monotonic()
         with self.lock:
             self.busy = True
             try:
-                return self._execute_locked(code, timeout_seconds, started)
+                return self._execute_locked(code, timeout_seconds)
             finally:
+                self.last_active = time.monotonic()
                 self.busy = False
 
-    def _execute_locked(self, code: str, timeout_seconds: float, started: float) -> dict:
+    def _execute_locked(self, code: str, timeout_seconds: float) -> dict:
         if not self.alive or self.proc is None:
-            return {"ok": False, "session_lost": True,
-                    "error": "interpreter is not running"}
-        self.out_lines.clear()
-        self.err_text.clear()
-        self.val_repr = None
-        self.done.clear()
+            return {"ok": False, "session_lost": True, "error": "interpreter is not running"}
+        for index, done in enumerate(self._frames):
+            self._output[index].clear()
+            self._truncated[index] = False
+            done.clear()
+        self.val_repr, self._status = None, "err"
+        started = time.monotonic()
+        deadline = started + max(1.0, float(timeout_seconds))
         try:
-            b64 = base64.b64encode(code.encode("utf-8")).decode("ascii")
-            assert self.proc.stdin is not None
-            self.proc.stdin.write((b64 + "\n").encode("ascii"))
+            self.proc.stdin.write(base64.b64encode(code.encode("utf-8")) + b"\n")
             self.proc.stdin.flush()
         except (OSError, ValueError):
-            self.alive = False
-            return {"ok": False, "session_lost": True,
-                    "error": "interpreter pipe closed"}
-        finished = self.done.wait(max(1.0, float(timeout_seconds)))
+            self.kill()
+            return {"ok": False, "session_lost": True, "error": "interpreter pipe closed"}
+        finished = all(done.wait(max(0.0, deadline - time.monotonic())) for done in self._frames)
         duration = round((time.monotonic() - started) * 1000, 1)
         if not finished:
-            # kill the whole interpreter: a thread cannot be aborted safely
             self.kill()
-            return {"ok": False, "session_lost": True, "timed_out": True,
-                    "stdout": "\n".join(self.out_lines)[:64 * 1024],
-                    "stderr": "\n".join(self.err_text)[:32 * 1024],
-                    "error": "command timeout; interpreter terminated",
-                    "duration_ms": duration}
+        out, err = [value[:limit].decode("utf-8", "replace").replace("\r\n", "\n")
+                    for value, limit in zip(self._output, self._limits)]
+        result = {"stdout": out, "stderr": err, "duration_ms": duration,
+                  "truncated": any(self._truncated) or any(len(v) > limit for v, limit in zip(self._output, self._limits))}
+        if not finished:
+            return {**result, "ok": False, "session_lost": True, "timed_out": True,
+                    "error": "command timeout; interpreter terminated"}
         if not self.alive:
-            return {"ok": False, "session_lost": True,
-                    "stdout": "\n".join(self.out_lines)[:64 * 1024],
-                    "stderr": "\n".join(self.err_text)[:32 * 1024],
-                    "error": "interpreter exited during command",
-                    "duration_ms": duration}
-        status = getattr(self, "_status", "err")
-        return {"ok": status == "ok",
-                "stdout": "\n".join(self.out_lines)[:64 * 1024],
-                "stderr": "\n".join(self.err_text)[:32 * 1024],
-                "result_repr": self.val_repr,
-                "duration_ms": duration}
+            return {**result, "ok": False, "session_lost": True,
+                    "error": "interpreter exited during command"}
+        return {**result, "ok": self._status == "ok", "result_repr": self.val_repr,
+                "error": err[:1000] if self._status != "ok" and err else None}
 
     def kill(self) -> None:
-        if self.proc is None:
-            return
-        try:
-            if self.proc.stdin:
-                try:
-                    self.proc.stdin.write(b"\x02CQUIT\x02\n")
-                    self.proc.stdin.flush()
-                    self.proc.stdin.close()
-                except (OSError, ValueError):
-                    pass
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        except OSError:
-            pass
-        finally:
+        with self._process_lock:
+            self._closed = True
             self.alive = False
-            self.done.set()
+            self.ready.set()
+            for done in self._frames:
+                done.set()
+            if self.proc is None:
+                return
+            try:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                if self.proc.stdin:
+                    try:
+                        self.proc.stdin.close()
+                    except OSError:
+                        pass
 
 
 class ConsoleManager:
-    """Session registry on the endpoint (in-memory; max sessions bounded)."""
+    """Bounded registry for the Agent's opt-in console processes."""
 
     def __init__(self, max_sessions: int = 3):
         self.sessions: dict[str, ConsoleSession] = {}
         self.max_sessions = max_sessions
+        self._lock = threading.Lock()
+        self._terminated: dict[str, float] = {}
 
-    def start(self, session_id: str, idle_timeout_seconds: float | None = None) -> dict:
+    def start(self, session_id: str, idle_timeout_seconds: float | None = None,
+              ttl_seconds: float | None = None) -> dict:
         self.reap()
-        existing = self.sessions.get(session_id)
-        if existing and existing.alive:
-            if idle_timeout_seconds is not None:
-                existing.idle_timeout = float(idle_timeout_seconds)
-            return {"ok": True, "session_id": session_id, "detail": "already running"}
-        if len(self.sessions) >= self.max_sessions:
-            return {"ok": False, "error": "local session limit reached"}
-        session = ConsoleSession(
-            session_id,
-            idle_timeout_seconds=float(idle_timeout_seconds or 300.0),
-        )
-        session.start()
-        if not session.ready.wait(10):
-            session.kill()
-            return {"ok": False, "error": "interpreter failed to start"}
-        self.sessions[session_id] = session
-        return {"ok": True, "session_id": session_id}
+        with self._lock:
+            if session_id in self._terminated:
+                return {"ok": False, "error": "session already terminated"}
+            existing = self.sessions.get(session_id)
+            if existing and existing.alive:
+                return {"ok": True, "session_id": session_id, "detail": "already running"}
+            if len(self.sessions) >= self.max_sessions:
+                return {"ok": False, "error": "local session limit reached"}
+            session = ConsoleSession(session_id, float(idle_timeout_seconds or 300.0), ttl_seconds)
+            self.sessions[session_id] = session
+        try:
+            session.start()
+            if session.ready.wait(5) and session.alive:
+                return {"ok": True, "session_id": session_id}
+        except OSError:
+            pass
+        self.terminate(session_id)
+        return {"ok": False, "error": "Python interpreter failed to start"}
 
     def execute(self, session_id: str, code: str, timeout_seconds: float) -> dict:
-        session = self.sessions.get(session_id)
+        with self._lock:
+            session = self.sessions.get(session_id)
         if session is None or not session.alive:
-            return {"ok": False, "session_lost": True,
-                    "error": "session not found on this endpoint"}
-        session.last_active = time.time()
+            return {"ok": False, "session_lost": True, "error": "session not found on this endpoint"}
         return session.execute(code, timeout_seconds)
 
+    def session_ids(self):
+        with self._lock:
+            return list(self.sessions)
+
     def terminate(self, session_id: str) -> dict:
-        session = self.sessions.pop(session_id, None)
-        if session is None:
-            return {"ok": True, "detail": "session not present"}
-        session.kill()
-        return {"ok": True, "detail": "terminated"}
+        with self._lock:
+            session = self.sessions.pop(session_id, None)
+            if len(self._terminated) >= 256:
+                self._terminated.pop(next(iter(self._terminated)))
+            self._terminated[session_id] = time.monotonic() + 300
+        if session is not None:
+            session.kill()
+        return {"ok": True, "detail": "terminated" if session is not None else "session not present"}
 
     def reap(self) -> None:
-        """Drop dead interpreters, plus interpreters idle beyond their window.
-
-        An idle session is killed (not just forgotten): the console interpreter
-        must not outlive the server-side idle policy. Busy sessions (a command
-        currently executing) are never reaped — the idle clock pauses while a
-        long command runs."""
-        now = time.time()
-        for sid, session in list(self.sessions.items()):
-            if not session.alive:
-                self.sessions.pop(sid, None)
-            elif not session.busy and (now - session.last_active) > session.idle_timeout:
-                self.sessions.pop(sid, None)
-                session.kill()
+        now = time.monotonic()
+        with self._lock:
+            self._terminated = {key: expiry for key, expiry in self._terminated.items() if expiry > now}
+            closed = [key for key, session in self.sessions.items() if not session.busy and session.ready.is_set()
+                      and (not session.alive or now - session.last_active > session.idle_timeout
+                           or (session.expiry is not None and now >= session.expiry))]
+        for key in closed:
+            self.terminate(key)
 
 
 # ---------------------------------------------------------------------------
@@ -3123,13 +3392,22 @@ class EndpointAgent:
             self.state.data["agent_token"] = token_env
         if args.server_url:
             self.state.data["server_url"] = self.server_url
-        self.signing_key = self.state.data.get("task_signing_v2_key", "")
+        self.signing_key = ""
+        self.signing_key_id = None
+        self._signing_protocol_known = False
+        self.max_screenshot_bytes = min(MAX_SCREENSHOT_BYTES, max(64 * 1024, getattr(args, "screenshot_max_bytes", MAX_SCREENSHOT_BYTES)))
+        self._screenshot_local_limit = self.max_screenshot_bytes
+        self.max_task_result_bytes = 256 * 1024
+        self.http_timeout = max(1, min(120, getattr(args, "http_timeout", 15.0)))
+        self.retry_max_delay = max(2, min(3600, getattr(args, "retry_max_delay", 300.0)))
         # enroll/status subparsers don't carry the run-only flags; default them.
         self.heartbeat_interval = max(5, int(getattr(args, "heartbeat_interval", 30) or 30))
         self.inventory_interval = max(30, int(getattr(args, "inventory_interval", 300) or 300))
         self.metrics_interval = min(86400, max(5, int(getattr(args, "metrics_interval", 60) or 60)))
         self.enable_metrics = not bool(getattr(args, "disable_metrics", False))
         self._metrics_supported = bool(self.state.data.get("metrics_supported", False))
+        self._snapshot_receipts = self.state.data.get("snapshot_receipts")
+        self._traffic_allowed = self.state.data.get("traffic_allowed", True)
         self.max_metric_payload_bytes = 256 * 1024
         services_raw = getattr(args, "services", None) or os.environ.get("NETAGENT_MONITORED_SERVICES", "")
         self.telemetry = EndpointTelemetryCollector(services=parse_service_allowlist(services_raw))
@@ -3137,7 +3415,7 @@ class EndpointAgent:
         self.telemetry.update_policy(metric_items=restored_policy.get("metric_items"),
                                      metric_intervals=restored_policy.get("metric_intervals"),
                                      monitored_services=restored_policy.get("monitored_services"), default_interval=self.metrics_interval)
-        self.poll_interval = max(1.0, float(getattr(args, "poll_interval", 5.0) or 5.0))
+        self.poll_interval = min(60.0, max(1.0, float(getattr(args, "poll_interval", 5.0) or 5.0)))
         self.allow_admin_exec = bool(getattr(args, "allow_admin_exec", False))
         self.allow_admin_console = bool(getattr(args, "allow_admin_console", False))
         self.allow_screenshot = bool(getattr(args, "allow_screenshot", False))
@@ -3156,7 +3434,18 @@ class EndpointAgent:
         self._slots = threading.BoundedSemaphore(self.max_workers)
         self._stop = threading.Event()
         self._workers: list[threading.Thread] = []
-        self._delivery_lock = threading.Lock()
+        self._delivery_locks = {lane: threading.Lock() for lane in ("results", "screenshots", "metrics")}
+        self._delivery_hold = dict.fromkeys(self._delivery_locks, 0.0)
+        self._exit_code = 0
+        self._periodic = False
+        self._inventory_wake = threading.Event()
+        self._inventory_wake.set()
+        self._traffic_wake = threading.Event()
+        self._traffic_wake.set()
+        self._poll_wake = threading.Event()
+        self._poll_id = None
+        self._regular_claims = 0
+        self._waiting_on_tasks = False
         self._execution_lock = threading.Lock()
         self._instance_lock_file = None
         self._metrics_wake = threading.Event()
@@ -3166,36 +3455,53 @@ class EndpointAgent:
             self.spool = ResultSpool(self.state.path)
         return self.spool
 
-    def _start_workers(self):
-        if self._workers:
+    def _acquire_instance(self):
+        if self._instance_lock_file is not None:
             return
-        spool = self._ensure_spool()
-        self._instance_lock_file = (spool.directory / "agent.lock").open("a+b")
+        path = ResultSpool.prepare_directory(self.state.path) / "agent.lock"
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        self._instance_lock_file = os.fdopen(fd, "r+b")
         try:
             if os.name == "posix":
                 import fcntl
-                fcntl.flock(self._instance_lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             else:
                 import msvcrt
-                self._instance_lock_file.seek(0)
-                self._instance_lock_file.write(b"0")
-                self._instance_lock_file.flush()
-                self._instance_lock_file.seek(0)
-                msvcrt.locking(self._instance_lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         except OSError:
             self._instance_lock_file.close()
             self._instance_lock_file = None
-            raise RuntimeError("another agent instance owns this spool")
+            raise RuntimeError("another agent instance owns this spool") from None
+        self.state.load()
+        token = os.environ.get("NETAGENT_AGENT_TOKEN")
+        if token:
+            self.state.data["agent_token"] = token
+        if os.environ.get("NETAGENT_AGENT_ID"):
+            self.state.data["agent_id"] = os.environ["NETAGENT_AGENT_ID"]
+
+    def _start_workers(self):
+        if self._workers:
+            return
+        self._acquire_instance()
+        spool = self._ensure_spool()
         spool.recover_interrupted(self.state.agent_id or "")
-        self._stop.clear()
         for index in range(self.max_workers):
             worker = threading.Thread(target=self._task_worker, args=(self._task_queue, False),
                                       name=f"endpoint-task-{index}", daemon=True)
             self._workers.append(worker)
         self._workers.append(threading.Thread(target=self._task_worker, args=(self._control_queue, True),
                                              name="endpoint-cancellation", daemon=True))
-        self._workers.append(threading.Thread(target=self._delivery_worker,
-                                             name="endpoint-results", daemon=True))
+        for lane in self._delivery_locks:
+            self._workers.append(threading.Thread(target=self._delivery_worker, args=(lane,),
+                                                 name=f"endpoint-{lane}", daemon=True))
+        if self._periodic:
+            for name, target in [
+                ("heartbeat", self._heartbeat_worker),
+                ("inventory", self._inventory_worker),
+                ("traffic", self._traffic_worker),
+            ]:
+                if name != "traffic" or self.enable_traffic:
+                    self._workers.append(threading.Thread(target=target, name=f"endpoint-{name}", daemon=True))
         self._workers.append(threading.Thread(target=self._metrics_collection_worker,
                                              name="endpoint-native-metrics", daemon=True))
         for worker in self._workers:
@@ -3208,7 +3514,7 @@ class EndpointAgent:
             except queue.Empty:
                 continue
             try:
-                self._execute_task_message(message)
+                self._execute_task_message(message, journaled=True)
             except Exception as exc:
                 # Execution is journaled. A disk failure must never trigger a
                 # repeat execution, nor silently kill the worker.
@@ -3217,73 +3523,94 @@ class EndpointAgent:
             finally:
                 if not control:
                     self._slots.release()
+                    self._poll_wake.set()
                 work_queue.task_done()
 
-    def _delivery_worker(self):
+    def _delivery_worker(self, lane):
         while not self._stop.is_set():
             try:
-                self.deliver_results()
+                self.deliver_results(lane)
             except (sqlite3.Error, OSError) as exc:
                 print(f"result spool unavailable: {type(exc).__name__}", file=sys.stderr)
             self._stop.wait(1)
 
     def _metrics_collection_worker(self):
-        """A single admitted collection using existing worker lifecycle/outbox.
-
-        The wake flag coalesces poll requests and does not form a job backlog.
-        Native I/O is isolated from heartbeat/task polling. Delivery remains
-        owned by the existing result worker.
-        """
+        pending = None
         while not self._stop.is_set():
-            if not self._metrics_wake.wait(0.2):
-                continue
+            requested = self._metrics_wake.wait(0.5)
             self._metrics_wake.clear()
-            if not (self.enable_metrics and self._metrics_supported) or not self._ensure_spool().has_metrics_capacity():
+            if self._stop.is_set() or not (self.enable_metrics and self._metrics_supported):
+                continue
+            if pending is None and not requested and not (self._periodic and self.telemetry.due_categories()):
                 continue
             try:
-                samples = self.telemetry.collect_due()
-                if samples and not self._stop.is_set() and self.enable_metrics and self._metrics_supported:
-                    self.push_metrics(samples)
+                if not self._ensure_spool().has_metrics_capacity():
+                    if not self._stop.wait(min(self.metrics_interval, 30)):
+                        LOG.warning("metric collection paused; local spool is full")
+                    continue
+                if pending is None:
+                    pending = self.telemetry.collect_due()
+                if pending:
+                    self._ensure_spool().put_metric_batches(self.state.agent_id, pending,
+                                                           max_payload_bytes=self.max_metric_payload_bytes)
+                pending = None
             except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
-                print(f"native metric collection deferred: {type(exc).__name__}", file=sys.stderr)
+                # Retain one rejected snapshot in memory while its admission
+                # conditions recover. The durable queue is never overwritten.
+                LOG.warning("metric collection deferred category=%s error=%s", type(exc).__name__, exc)
+                self._stop.wait(min(self.metrics_interval, 30))
 
-    def deliver_results(self):
-        if not self._delivery_lock.acquire(blocking=False):
+    def deliver_results(self, lane=None):
+        if lane is None:
+            for name in self._delivery_locks:
+                self.deliver_results(name)
+            return
+        if time.monotonic() < self._delivery_hold[lane]:
+            return
+        lock = self._delivery_locks[lane]
+        if not lock.acquire(blocking=False):
             return
         try:
             spool = self._ensure_spool()
-            for row in spool.due(self.state.agent_id or ""):
+            is_metrics = lane == "metrics"
+            rows = spool.due_metrics(self.state.agent_id or "") if is_metrics else spool.due(self.state.agent_id or "", limit=2, lane=lane)
+            for row in rows:
+                if self._stop.is_set() and self._periodic:
+                    break
+                path = "/api/agent/v1/metrics" if is_metrics else f"/api/agent/v1/tasks/{row['task_id']}/result"
                 try:
-                    response = self.api().request("POST", f"/api/agent/v1/tasks/{row['task_id']}/result",
-                                                  payload=json.loads(row["payload_json"]))
-                    if not spool.acknowledge(row, response):
-                        raise ApiError(0, "server acknowledgment does not match this result")
+                    response = self.api().request("POST", path, payload=json.loads(row["payload_json"]))
+                    acknowledge = spool.acknowledge_metrics if is_metrics else spool.acknowledge
+                    if not acknowledge(row, response):
+                        raise ApiError(0, category="invalid_acknowledgment")
+                    LOG.debug("delivery lane=%s queue_age_ms=%.1f retries=%s", lane,
+                              (time.time() - row["created_epoch"]) * 1000, row["retry_count"])
                 except (ApiError, OSError, ValueError) as exc:
-                    spool.failed_delivery(row["result_id"], exc)
-                    print(f"result delivery deferred: {type(exc).__name__}", file=sys.stderr)
-            for row in spool.due_metrics(self.state.agent_id or ""):
-                try:
-                    response = self.api().request("POST", "/api/agent/v1/metrics", payload=json.loads(row["payload_json"]))
-                    if not spool.acknowledge_metrics(row, response):
-                        raise ApiError(0, "server acknowledgment does not match this metric delivery")
-                except (ApiError, OSError, ValueError) as exc:
-                    spool.failed_metrics_delivery(row["delivery_id"], exc)
-                    print(f"metric delivery deferred: {type(exc).__name__}", file=sys.stderr)
+                    defer = spool.failed_metrics_delivery if is_metrics else spool.failed_delivery
+                    attempt, delay = defer(row["delivery_id" if is_metrics else "result_id"], exc, self.retry_max_delay)
+                    LOG.warning("delivery lane=%s category=%s status=%s retry_attempt=%s retry_delay_s=%s",
+                                lane, getattr(exc, "category", type(exc).__name__), getattr(exc, "status", None),
+                                attempt, round(delay, 2) if delay is not None else "blocked")
+                    if getattr(exc, "retry_after", 0):
+                        self._delivery_hold[lane] = time.monotonic() + exc.retry_after
+                        break
         finally:
-            self._delivery_lock.release()
+            lock.release()
 
     def shutdown(self, timeout=30.0):
-        if self.spool is None and not self._workers:
+        if self.spool is None and not self._workers and self._instance_lock_file is None:
             return
         self._stop.set()
-        self._metrics_wake.set()
+        for event in (self._metrics_wake, self._inventory_wake, self._traffic_wake, self._poll_wake):
+            event.set()
         deadline = time.monotonic() + timeout
+        for session_id in self.console.session_ids():
+            self.console.terminate(session_id)
         for worker in self._workers:
             worker.join(timeout=max(0, deadline - time.monotonic()))
-        for session_id in list(self.console.sessions):
+        for session_id in self.console.session_ids():
             self.console.terminate(session_id)
         if not any(worker.is_alive() for worker in self._workers):
-            self.deliver_results()
             if self.spool:
                 self.spool.close()
                 self.spool = None
@@ -3323,7 +3650,7 @@ class EndpointAgent:
                 )
                 raise SystemExit(2)
             self.client = ApiClient(self.server_url, self.state.agent_token,
-                                    ca_bundle=os.environ.get("NETAGENT_CA_BUNDLE"))
+                                    ca_bundle=os.environ.get("NETAGENT_CA_BUNDLE"), timeout=self.http_timeout)
         else:
             # credential may have just been granted by self-registration:
             # keep the cached connection's token in step with the state file
@@ -3375,10 +3702,14 @@ class EndpointAgent:
         mac = next((i.get("mac") for i in ifaces
                     if i.get("mac") and i.get("classification") != "loopback"), None)
         gateway = next((i.get("gateway") for i in ifaces if i.get("gateway")), None)
-        request_id = self.state.data.get("auto_request_id") or uuid.uuid4().hex
+        request_id = self.state.data.get("auto_request_id")
         identity_key = self.state.data.get("auto_identity_key")
-        if not identity_key:
-            identity_key = secrets.token_hex(32)
+        if not request_id or not identity_key:
+            request_id = request_id or uuid.uuid4().hex
+            identity_key = identity_key or secrets.token_hex(32)
+            self.state.data.update(server_url=self.server_url, auto_request_id=request_id,
+                                   auto_identity_key=identity_key, auto_registered_at=None)
+            self.state.save()
         identity_key_hash = hashlib.sha256(identity_key.encode("utf-8")).hexdigest()
         response = self.api().request("POST", "/api/agent/v1/register", auth=False, payload={
             "request_id": request_id,
@@ -3386,18 +3717,21 @@ class EndpointAgent:
             "hostname": platform.node() or None,
             "platform": collect_platform(),
             "agent_version": AGENT_VERSION,
-            "claimed_ips": self._quick_ips(),
+            "claimed_ips": [ip for iface in ifaces for ip in (iface.get("ipv4") or []) + (iface.get("ipv6") or [])][:20],
             "mac": mac,
             "gateway": gateway,
         })
+        stored_id = response.get("request_id")
+        if not isinstance(stored_id, str) or not re.fullmatch(r"[a-fA-F0-9]{16,64}", stored_id):
+            raise ApiError(200, category="invalid_registration_response", retryable=True)
         self.state.data.update({
             "server_url": self.server_url,
-            "auto_request_id": request_id,
+            "auto_request_id": stored_id,
             "auto_identity_key": identity_key,
             "auto_registered_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         })
         self.state.save()
-        return str(response.get("request_id") or request_id)
+        return stored_id
 
     def poll_registration(self) -> int | None:
         """Ask the core for the registration decision.
@@ -3405,27 +3739,38 @@ class EndpointAgent:
         Returns None when still pending/unknown (keep the loop running), 0
         when enrollment is complete, 2 when the agent must stop (rejected or
         credential already consumed elsewhere)."""
-        request_id = self.state.data.get("auto_request_id")
-        identity_key = self.state.data.get("auto_identity_key")
-        if not request_id or not identity_key:
-            request_id = self.self_register()
+        if not self.state.data.get("auto_registered_at") or not all(
+            self.state.data.get(key) for key in ("auto_request_id", "auto_identity_key")
+        ):
+            self.self_register()
+        request_id = self.state.data["auto_request_id"]
+        identity_key = self.state.data["auto_identity_key"]
+        prepared = self.state.data.get("auto_prepared_token")
+        if not prepared:
+            prepared = "agt_" + secrets.token_urlsafe(32)
+            self.state.data["auto_prepared_token"] = prepared
+            self.state.save()
         try:
             response = self.api().request(
                 "POST", f"/api/agent/v1/register/{request_id}/claim", auth=False,
-                payload={"identity_key": identity_key},
+                payload={"identity_key": identity_key,
+                         "credential_hash": hashlib.sha256(prepared.encode("utf-8")).hexdigest()},
             )
         except ApiError as exc:
             if exc.status == 404:
-                # request expired server-side → announce again
-                self.state.data.pop("auto_request_id", None)
+                self.state.data["auto_registered_at"] = None
                 self.state.save()
                 return None
             raise
         status = response.get("status")
-        if status == "APPROVED":
+        if status == "APPROVED" or (status == "ENROLLED" and response.get("credential_prepared") is True):
+            token = prepared if response.get("credential_prepared") is True else response.get("agent_token")
+            if not isinstance(token, str) or not token or not isinstance(response.get("agent_id"), str) or not response["agent_id"]:
+                raise ApiError(200, category="invalid_claim_response", retryable=True)
+            self.state.data.pop("auto_prepared_token", None)
             self.state.data.update({
                 "agent_id": response["agent_id"],
-                "agent_token": response["agent_token"],
+                "agent_token": token,
                 "enrolled_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "executed_task_ids": [],
                 "seen_envelope_nonces": [],
@@ -3442,11 +3787,10 @@ class EndpointAgent:
                 self.state.save()
             return None
         if status == "REJECTED":
-            print("درخواست ثبت‌نام رد شد؛ دلیل: "
-                  f"{response.get('reason') or 'مشخص نشده'}", file=sys.stderr)
+            print("درخواست ثبت‌نام رد شد؛ جزئیات در داشبورد مدیر.", file=sys.stderr)
             return 2
         if status == "EXPIRED":
-            self.state.data.pop("auto_request_id", None)
+            self.state.data["auto_registered_at"] = None
             self.state.save()
             return None
         if status == "ENROLLED":
@@ -3454,7 +3798,7 @@ class EndpointAgent:
                   "برای ثبت‌نام مجدد، عامل قدیمی را در سرور Revoke کنید.",
                   file=sys.stderr)
             return 2
-        return None
+        raise ApiError(200, category="invalid_claim_status", retryable=True)
 
     # -- loop steps ------------------------------------------------------------
 
@@ -3485,49 +3829,167 @@ class EndpointAgent:
         except (ValueError, TypeError) as exc:
             raise ApiError(0, "invalid metric collection policy") from exc
         policy = {key: response[key] for key in ("metric_items", "metric_intervals", "monitored_services") if key in response}
-        if self.state.data.get("metrics_supported") != self._metrics_supported or self.state.data.get("metric_policy") != policy:
-            self.state.data["metrics_supported"] = self._metrics_supported
-            self.state.data["metric_policy"] = policy
+        self._snapshot_receipts = response.get("snapshot_receipts") is True
+        self._traffic_allowed = response.get("traffic_enabled") is not False
+        persisted = {"metrics_supported": self._metrics_supported, "metric_policy": policy,
+                     "snapshot_receipts": self._snapshot_receipts, "traffic_allowed": self._traffic_allowed}
+        if any(self.state.data.get(key) != value for key, value in persisted.items()):
+            self.state.data.update(persisted)
             self.state.save()
-        if (self.allow_admin_exec or self.allow_admin_console or self.allow_screenshot) and response.get("task_signing_protocol") == 2:
-            credential = self.api().request("GET", "/api/agent/v1/signing-key")
-            if credential.get("agent_id") != self.state.agent_id or credential.get("protocol_version") != 2:
-                raise ApiError(0, "invalid signing credential identity")
-            key = credential.get("key", "")
-            if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
-                raise ApiError(0, "invalid signing credential")
-            self.signing_key = key
-            if self.state.data.get("task_signing_v2_key") != key:
-                self.state.data.update(task_signing_v2_key=key, task_signing_key_id=credential["key_id"])
-                self.state.save()
+        limit = response.get("max_task_result_bytes")
+        if isinstance(limit, int) and 4096 <= limit <= 4 * 1024 * 1024:
+            self.max_task_result_bytes = min(limit, 256 * 1024)
+        screenshot_limit = response.get("screenshot_max_bytes")
+        if isinstance(screenshot_limit, int) and screenshot_limit >= 64 * 1024:
+            self.max_screenshot_bytes = min(screenshot_limit, self._screenshot_local_limit)
         if response.get("agent_status") == "revoked":
-            raise SystemExit("اعتبارنامه‌ی این عامل در سرور باطل شده است (403).")
+            raise ApiError(403)
+        self._signing_protocol_known = "task_signing_key_id" in response
         return response
 
-    def push_inventory(self) -> None:
+    def _refresh_signing_key(self, heartbeat):
+        if not (self.allow_admin_exec or self.allow_admin_console or self.allow_screenshot):
+            return
+        key_id = heartbeat.get("task_signing_key_id")
+        if heartbeat.get("task_signing_protocol") != 2 or (self._signing_protocol_known and not key_id):
+            self.signing_key_id, self.signing_key = None, ""
+            return
+        if self.signing_key and key_id == self.signing_key_id:
+            return
+        try:
+            credential = self.api().request("GET", "/api/agent/v1/signing-key")
+            key = credential.get("key", "")
+            received_id = credential.get("key_id", "")
+            if (credential.get("agent_id") != self.state.agent_id or credential.get("protocol_version") != 2
+                    or not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key)
+                    or not isinstance(received_id, str) or not re.fullmatch(r"[0-9a-f]{16}", received_id)):
+                raise ApiError(200, category="invalid_signing_credential", retryable=True)
+            self.signing_key_id, self.signing_key = received_id, key
+            self._poll_wake.set()
+        except ApiError as exc:
+            if key_id != self.signing_key_id:
+                self.signing_key_id, self.signing_key = None, ""
+            LOG.warning("signing credential unavailable category=%s status=%s", exc.category, exc.status)
+
+    def _heartbeat_step(self):
+        heartbeat = self.heartbeat()
+        interval = heartbeat.get("heartbeat_interval_seconds")
+        if isinstance(interval, (int, float)) and 5 <= interval <= 3600:
+            self.heartbeat_interval = float(interval)
+        interval = heartbeat.get("inventory_interval_seconds")
+        if isinstance(interval, (int, float)) and 30 <= interval <= 86400:
+            self.inventory_interval = float(interval)
+        if heartbeat.get("inventory_due") and not self.last_inventory:
+            self._inventory_wake.set()
+        self._refresh_signing_key(heartbeat)
+
+    def _heartbeat_worker(self):
+        self._run_activity("heartbeat", self._heartbeat_step,
+                           lambda: self.heartbeat_interval * random.uniform(0.95, 1.05))
+
+    def _inventory_worker(self):
+        self._snapshot_worker("inventory", self._inventory_payload, lambda: self.inventory_interval,
+                              self._inventory_wake)
+
+    def _traffic_worker(self):
+        self._snapshot_worker("traffic", self._traffic_payload,
+                              lambda: self.heartbeat_interval * random.uniform(0.95, 1.05), self._traffic_wake)
+
+    def _snapshot_worker(self, kind, collect, interval, wake):
+        spool = self._ensure_spool()
+        next_capture = 0.0
+        pending = None
+        while not self._stop.is_set():
+            if kind == "traffic" and not self._traffic_allowed:
+                self._stop.wait(1)
+                continue
+            try:
+                if time.monotonic() >= next_capture:
+                    next_capture = time.monotonic() + interval()
+                    if spool.has_snapshot_capacity(kind):
+                        if pending is None:
+                            pending = collect()
+                        if pending is not None:
+                            spool.put_snapshot(self.state.agent_id, kind, pending)
+                            pending = None
+                    else:
+                        LOG.warning("telemetry collection paused lane=%s reason=spool_full", kind)
+                if self._snapshot_receipts is not None:
+                    self._send_snapshot(kind, spool)
+            except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error) as exc:
+                LOG.warning("telemetry snapshot deferred lane=%s category=%s", kind, type(exc).__name__)
+            wake.wait(1)
+            wake.clear()
+
+    def _send_snapshot(self, kind, spool):
+        row = spool.due_snapshot(self.state.agent_id, kind)
+        if row is None:
+            return
+        legacy = not self._snapshot_receipts
+        try:
+            response = self.api().request("POST", f"/api/agent/v1/{kind}", payload=json.loads(row["payload_json"]))
+            if not spool.acknowledge_snapshot(row, response, legacy=legacy):
+                raise ApiError(0, category="invalid_acknowledgment")
+            if kind == "inventory":
+                self.last_inventory = time.time()
+        except ApiError as exc:
+            if legacy:
+                exc = ApiError(exc.status, category="legacy_snapshot_delivery_unconfirmed", retryable=False)
+            attempt, delay = spool.failed_snapshot_delivery(row["delivery_id"], exc, self.retry_max_delay)
+            LOG.warning("delivery lane=%s category=%s status=%s retry_attempt=%s retry_delay_s=%s",
+                        kind, exc.category, exc.status, attempt, round(delay, 2) if delay is not None else "blocked")
+
+    def _run_activity(self, name, operation, interval):
+        attempt = 0
+        while not self._stop.is_set():
+            try:
+                operation()
+                attempt = 0
+                delay = interval()
+            except ApiError as exc:
+                if name == "heartbeat" and exc.status in (401, 403):
+                    LOG.error("heartbeat credential rejected status=%s", exc.status)
+                    self._exit_code = 2
+                    self._stop.set()
+                    self._poll_wake.set()
+                    return
+                attempt += 1
+                delay = self._delay_for(name, exc, attempt)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                LOG.warning("activity=%s category=%s", name, type(exc).__name__)
+                delay = max(5, interval())
+            self._stop.wait(delay)
+
+    def _delay_for(self, activity, error, attempt):
+        delay = (retry_delay(attempt, self.retry_max_delay, error.retry_after)
+                 if error.retryable else self.retry_max_delay)
+        LOG.warning("activity=%s category=%s status=%s retry_attempt=%s retry_delay_s=%.2f",
+                    activity, error.category, error.status or "-", attempt, delay)
+        return delay
+
+    def _inventory_payload(self):
         payload = collect_inventory()
         payload["monitored_services"] = list(self.telemetry.local_services)
         self.last_inventory_payload = payload
-        self.api().request("POST", "/api/agent/v1/inventory", payload=payload)
+        return payload
+
+    def push_inventory(self) -> None:
+        self.api().request("POST", "/api/agent/v1/inventory", payload=self._inventory_payload())
         self.last_inventory = time.time()
 
+    @staticmethod
+    def _traffic_payload():
+        sample = collect_traffic()
+        if sample.get("interfaces") or sample.get("connections"):
+            return {"collected_at_epoch": round(time.time(), 3), "interfaces": sample["interfaces"],
+                    "connections": sample["connections"]}
+        return None
+
     def push_traffic(self) -> None:
-        """Host-local traffic metadata; silently skipped when disabled."""
-        if not self.enable_traffic:
-            return
-        try:
-            sample = collect_traffic()
-            if sample.get("interfaces") or sample.get("connections"):
-                self.api().request("POST", "/api/agent/v1/traffic", payload={
-                    "collected_at_epoch": round(time.time(), 3),
-                    "interfaces": sample["interfaces"],
-                    "connections": sample["connections"],
-                })
-        except ApiError as exc:
-            if exc.status != 409:
-                print(f"traffic push failed: {exc}", file=sys.stderr)
-        except Exception as exc:  # traffic must never break the loop
-            print(f"traffic collector error: {exc}", file=sys.stderr)
+        if self.enable_traffic and self._traffic_allowed:
+            sample = self._traffic_payload()
+            if sample:
+                self.api().request("POST", "/api/agent/v1/traffic", payload=sample)
 
     def push_metrics(self, samples: list[dict] | None = None) -> dict | None:
         """Enqueue telemetry durably; the existing delivery worker retries it."""
@@ -3561,46 +4023,94 @@ class EndpointAgent:
         if self.telemetry.due_categories():
             self._metrics_wake.set()
 
-    def poll_and_execute_task(self) -> None:
-        if self._stop.is_set() or not self._ensure_spool().has_capacity():
-            return
-        self.console.reap()
-        normal_slot = self._slots.acquire(blocking=False)
+    def poll_and_execute_task(self) -> bool:
+        spool = self._ensure_spool()
+        if self._stop.is_set() or not spool.has_capacity(NORMAL_RESULT_RESERVATION_BYTES, control=True):
+            return False
+        normal_slot = spool.has_capacity(NORMAL_RESULT_RESERVATION_BYTES) and self._slots.acquire(blocking=False)
+        self._waiting_on_tasks = not normal_slot
         if not normal_slot and self._control_queue.full():
-            return
+            return False
         try:
-            path = "/api/agent/v1/tasks/next" + ("" if normal_slot else "?control_only=true")
-            response = self.api().request("GET", path)
+            self._poll_id = self._poll_id or uuid.uuid4().hex
+            query = ["poll_id=" + self._poll_id]
+            if self._regular_claims >= 7 and normal_slot:
+                query.append("prefer_diagnostic=true")
+            query.append("signing_key_id=" + (self.signing_key_id or "none"))
+            screenshot_space = self.allow_screenshot and normal_slot and spool.has_screenshot_capacity()
+            if self.allow_screenshot and not screenshot_space:
+                query.append("accept_screenshot=false")
+            if not normal_slot:
+                query.append("control_only=true")
+            response = self.api().request("GET", "/api/agent/v1/tasks/next?" + "&".join(query))
             message = response.get("task")
             if not message:
-                return
-            if not normal_slot and message.get("type") != "console_terminate":
-                self._submit_result(message.get("task_id"), False, None, "server does not support control-only polling")
-                return
-            (self._task_queue if normal_slot else self._control_queue).put_nowait(message)
+                self._poll_id = None
+                return False
+            task_id = message.get("task_id") if isinstance(message, dict) else None
+            if not isinstance(task_id, str) or not task_id:
+                raise ApiError(200, category="invalid_task_response", retryable=True)
+            control = message.get("type") == "console_terminate"
+            screenshot = message.get("type") == "screen_capture"
+            reserve = RESULT_RESERVATION_BYTES if screenshot and screenshot_space else NORMAL_RESULT_RESERVATION_BYTES
+            if not self._journal_task(message, reserve=reserve, control=control or not normal_slot):
+                self._poll_id = None
+                return False
+            self._poll_id = None
+            if control and not self._control_queue.full():
+                self._control_queue.put_nowait(message)
+                return True
+            if not normal_slot or (screenshot and self.allow_screenshot and not screenshot_space):
+                reason = "screenshot spool is at capacity" if screenshot else "Agent control queue is full or legacy server ignored control_only"
+                self._submit_result(task_id, False, None, reason)
+                return True
+            self._task_queue.put_nowait(message)
+            self._regular_claims = (self._regular_claims + 1) % 8
             normal_slot = False
+            return True
         finally:
             if normal_slot:
                 self._slots.release()
 
     # -- task execution ---------------------------------------------------------
 
-    def _execute_task_message(self, message: dict) -> None:
+    @staticmethod
+    def _task_expiry(message, now):
+        expires = (message.get("envelope") or {}).get("expires_epoch")
+        if isinstance(expires, (int, float)):
+            return expires
+        if message.get("expires_at"):
+            try:
+                return datetime.fromisoformat(message["expires_at"]).timestamp()
+            except (ValueError, TypeError, OSError):
+                return now - 1
+        return None
+
+    def _journal_task(self, message, *, reserve=RESULT_RESERVATION_BYTES, control=False):
+        task_id = str(message.get("task_id") or "unknown")
+        with self._execution_lock:
+            if task_id in self.state.data.get("executed_task_ids", []):
+                return False
+            return self._ensure_spool().begin(task_id, self.state.agent_id or "",
+                                              self._task_expiry(message, time.time()), reserve=reserve, control=control)
+
+    def _execute_task_message(self, message: dict, *, journaled=False) -> None:
         task_id = message.get("task_id") or "unknown"
         ttype = message.get("type", "")
         started_epoch = time.time()
-        with self._execution_lock:
-            if str(task_id) in self.state.data.get("executed_task_ids", []):
-                return
-            if not self._ensure_spool().begin(str(task_id), self.state.agent_id or "",
-                    (message.get("envelope") or {}).get("expires_epoch")):
-                return
+        expires_epoch = self._task_expiry(message, started_epoch)
+        if not journaled and not self._journal_task(message):
+            return
+        if isinstance(expires_epoch, (int, float)) and started_epoch >= expires_epoch:
+            self._submit_result(task_id, False, None, "task expired before local execution")
+            return
         if ttype in ("admin_python_script", "console_session",
                      "console_command", "console_terminate", "screen_capture"):
-            ok, reason = verify_envelope(
-                message, self.signing_key, self.state.agent_id or "",
-                seen_nonces=self.state.data.setdefault("seen_envelope_nonces", []),
-            )
+            with self._execution_lock:
+                ok, reason = verify_envelope(
+                    message, self.signing_key, self.state.agent_id or "",
+                    seen_nonces=self.state.data.setdefault("seen_envelope_nonces", []),
+                )
             if not ok:
                 self._submit_result(task_id, False, None,
                                     f"signature verification failed: {reason}")
@@ -3620,8 +4130,12 @@ class EndpointAgent:
 
         result, ok = self._dispatch_by_type(ttype, message.get("params") or {},
                                             message.get("timeout_seconds"))
+        screenshot = ttype == "screen_capture" and ok
         self._submit_result(task_id, ok, result, None if ok else (result or {}).get("error"),
-                            started_epoch=started_epoch, max_output_bytes=8 * 1024 * 1024 if ttype == "screen_capture" else 256 * 1024)
+                            started_epoch=started_epoch,
+                            max_output_bytes=RESULT_RESERVATION_BYTES - 4096 if screenshot else self.max_task_result_bytes,
+                            lane="screenshots" if screenshot else "results")
+        LOG.debug("task type=%s duration_ms=%.1f ok=%s", ttype, (time.time() - started_epoch) * 1000, ok)
 
     def _dispatch_by_type(self, ttype: str, params: dict, timeout_seconds) -> tuple[dict, bool]:
         try:
@@ -3644,14 +4158,20 @@ class EndpointAgent:
                 result = run_admin_script(params, timeout_seconds)
                 return result, bool(result.get("ok"))
             if ttype == "screen_capture":
-                result = capture_screen(params, timeout_seconds)
+                limit = params.get("max_image_bytes")
+                max_bytes = min(limit, self.max_screenshot_bytes) if isinstance(limit, int) and limit > 0 else self.max_screenshot_bytes
+                result = capture_screen(params, timeout_seconds, max_bytes=max_bytes)
                 return result, bool(result.get("ok"))
             if ttype == "console_session":
                 try:
                     idle = float(params.get("idle_timeout_seconds") or 300.0)
                 except (TypeError, ValueError):
                     idle = 300.0
-                result = self.console.start(str(params.get("session_id")), idle)
+                expiry = params.get("session_expiry_epoch")
+                remaining = expiry - time.time() if isinstance(expiry, (int, float)) else None
+                if remaining is not None and remaining <= 0:
+                    return {"ok": False, "error": "console session expired before startup"}, False
+                result = self.console.start(str(params.get("session_id")), idle, remaining)
                 return result, bool(result.get("ok"))
             if ttype == "console_command":
                 result = self.console.execute(
@@ -3674,7 +4194,7 @@ class EndpointAgent:
 
     def _submit_result(self, task_id: str, ok: bool, result: dict | None,
                        error: str | None, started_epoch: float | None = None,
-                       max_output_bytes: int = 256 * 1024) -> None:
+                       max_output_bytes: int = 256 * 1024, lane: str = "results") -> None:
         body = {
             "ok": bool(ok),
             "result": result or {},
@@ -3683,7 +4203,7 @@ class EndpointAgent:
             "started_at_epoch": started_epoch,
             "finished_at_epoch": time.time(),
         }
-        self._ensure_spool().put(task_id, self.state.agent_id or "", body, max_output_bytes=max_output_bytes)
+        self._ensure_spool().put(task_id, self.state.agent_id or "", body, max_output_bytes=max_output_bytes, lane=lane)
 
     # -- main loop ---------------------------------------------------------------
 
@@ -3695,79 +4215,84 @@ class EndpointAgent:
             return self._run_loop(once)
         except KeyboardInterrupt:
             return 0
+        except SystemExit as exc:
+            if isinstance(exc.code, str):
+                LOG.error("%s", exc.code)
+            return 2
+        except (OSError, ValueError, RuntimeError) as exc:
+            LOG.error("agent stopped category=%s", type(exc).__name__)
+            return 2
         finally:
             self.shutdown()
             if previous_term is not None:
                 signal.signal(signal.SIGTERM, previous_term)
 
     def _run_loop(self, once: bool = False) -> int:
-        client = self.api()
-        if not self.state.agent_id or not self.state.agent_token:
-            # No credential yet: introduce this endpoint automatically and let
-            # the run loop poll for the administrator's approval decision.
-            print("عامل ثبت‌نام نشده است؛ معرفی خودکار به مرکز انجام می‌شود…")
-            try:
-                self.self_register()
-            except ApiError as exc:
-                if exc.status == 403:
-                    print("ثبت‌نام خودکار روی سرور غیرفعال است؛ یا توکن یک‌بارمصرف "
-                          "به‌صورت دستی با enroll وارد کنید.", file=sys.stderr)
-                    return 2
-                print(f"ارتباط با مرکز برقرار نشد ({exc})؛ دوباره تلاش کنید.",
-                      file=sys.stderr)
-                return 2
+        self._acquire_instance()
+        self.api()
         attempt = 0
-        last_claim_poll = 0.0
-        while not self._stop.is_set():
+        if not self.state.agent_id or not self.state.agent_token:
+            print("عامل ثبت‌نام نشده است؛ معرفی خودکار به مرکز انجام می‌شود…", flush=True)
+        while not self._stop.is_set() and not (self.state.agent_id and self.state.agent_token):
             try:
-                if not self.state.agent_token:
-                    # pre-enrollment: poll the registration decision on a slow
-                    # cadence; diagnostics stay off until approved
-                    claim_cadence = max(10.0, self.poll_interval * 4)
-                    if time.time() - last_claim_poll >= claim_cadence:
-                        last_claim_poll = time.time()
-                        outcome = self.poll_registration()
-                        if outcome == 0:
-                            continue  # enrolled now: heartbeat on the next pass
-                        if outcome == 2:
-                            return 2
-                if self.state.agent_token:
-                    self._start_workers()
-                    # Previously advertised telemetry remains collectable
-                    # offline; the outbox owns retries and fixed timestamps.
-                    self._queue_due_metrics()
-                    if time.time() - self.last_heartbeat >= self.heartbeat_interval:
-                        hb = self.heartbeat()
-                        # the server may adjust the cadence centrally (e.g.
-                        # probe storms quieted): honor it, never faster than 5s.
-                        hb_interval = hb.get("heartbeat_interval_seconds")
-                        if isinstance(hb_interval, (int, float)) and hb_interval >= 1:
-                            self.heartbeat_interval = min(3600.0, max(5.0, float(hb_interval)))
-                        if hb.get("inventory_due") or \
-                                time.time() - self.last_inventory >= self.inventory_interval:
-                            self.push_inventory()
-                        if self.enable_traffic:
-                            self.push_traffic()
-                    self._queue_due_metrics()
-                    self.poll_and_execute_task()
-                attempt = 0
-            except ApiError as exc:
-                if self.state.agent_token and exc.status in (401, 403):
+                outcome = self.poll_registration()
+                if outcome == 2:
                     return 2
+                if outcome == 0:
+                    break
                 if once:
+                    return 0
+                attempt = 0
+                delay = max(10.0, self.poll_interval * 4) * random.uniform(0.9, 1.1)
+            except ApiError as exc:
+                if once or not exc.retryable:
+                    LOG.error("registration stopped category=%s status=%s", exc.category, exc.status)
                     return 2
                 attempt += 1
-                delay = min(30.0, 2.0 * (2 ** min(attempt, 5))) + random.uniform(0, 1.5)
-                print(f"خطای ارتباط ({exc}); تلاش دوباره در {delay:.1f}s", file=sys.stderr)
+                delay = self._delay_for("registration", exc, attempt)
+            self._stop.wait(delay)
+        if self._stop.is_set():
+            return self._exit_code
+        self._periodic = not once
+        self._start_workers()
+        if once:
+            try:
+                self._heartbeat_step()
+                self.push_inventory()
+                self.push_traffic()
+                if self.enable_metrics and self._metrics_supported:
+                    self.push_metrics()
+                self.poll_and_execute_task()
+                self._task_queue.join()
+                self._control_queue.join()
+                self.deliver_results()
+            except ApiError as exc:
+                LOG.error("agent request failed category=%s status=%s", exc.category, exc.status)
+                return 2
+            return 0
+        idle = attempt = 0
+        while not self._stop.is_set():
+            self._poll_wake.clear()
+            try:
+                claimed = self.poll_and_execute_task()
+                attempt = 0
+                idle = 0 if claimed else min(idle + 1, 4)
+                maximum = max(self.poll_interval, min(2 * self.poll_interval, 12))
+                delay = min(maximum, self.poll_interval * (1 + idle / 4) if idle else 1.0)
+                if self._waiting_on_tasks:
+                    delay = min(delay, 2.0)
+                delay *= random.uniform(0.8, 1.0)
+            except ApiError as exc:
+                if exc.status in (401, 403):
+                    LOG.error("task polling credential rejected status=%s", exc.status)
+                    return 2
+                attempt += 1
+                delay = self._delay_for("task_poll", exc, attempt)
+                # Local work becoming available cannot bypass Retry-After.
                 self._stop.wait(delay)
                 continue
-            except SystemExit as exc:
-                print(str(exc), file=sys.stderr)
-                return 2
-            if once:
-                return 0
-            self._stop.wait(self.poll_interval)
-        return 0
+            self._poll_wake.wait(delay)
+        return self._exit_code
 
 
 # ---------------------------------------------------------------------------
@@ -3794,8 +4319,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="فقط تست محلی: اجازه‌ی http بدون رمزنگاری")
 
     run = sub.add_parser("run", help="اجرای دوره‌ای: ضربان + inventory + تسک‌ها")
-    run.add_argument("--server-url", default=None)
-    run.add_argument("--state-file", default=None)
+    run.add_argument("--server-url", default=argparse.SUPPRESS)
+    run.add_argument("--state-file", default=argparse.SUPPRESS)
     run.add_argument("--heartbeat-interval", type=int, default=30)
     run.add_argument("--inventory-interval", type=int, default=300)
     run.add_argument("--metrics-interval", type=int, default=60,
@@ -3805,6 +4330,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--services", default=None,
                      help="فهرست سرویس‌های مجاز سیستمی با کاما برای پایش وضعیت (مثلاً ssh,nginx)")
     run.add_argument("--poll-interval", type=float, default=5.0)
+    run.add_argument("--http-timeout", type=float, default=15.0)
+    run.add_argument("--retry-max-delay", type=float, default=300.0)
+    run.add_argument("--screenshot-max-bytes", type=int, default=MAX_SCREENSHOT_BYTES)
     run.add_argument("--task-workers", type=int, default=1, choices=range(1, 5),
                      help="تعداد worker اجرای تسک؛ پیش‌فرض یک، حداکثر چهار")
     run.add_argument("--once", action="store_true", help="فقط یک دور اجرا کن")
@@ -3840,6 +4368,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=os.environ.get("NETAGENT_LOG_LEVEL", "INFO").upper(),
+                        format="%(asctime)s %(levelname)s %(message)s")
     parser = build_parser()
     args = parser.parse_args(argv)
     # --server-url/--state-file are top-level; subcommands may also pass them

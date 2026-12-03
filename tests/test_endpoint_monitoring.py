@@ -302,9 +302,10 @@ def test_native_collection_does_not_block_poll_and_wake_requests_coalesce(tmp_pa
         for _ in range(20):
             agent._queue_due_metrics()
         agent.poll_and_execute_task()
-        assert agent.client.request.call_args.args[1] == "/api/agent/v1/tasks/next"
+        path = agent.client.request.call_args.args[1]
+        assert path.startswith("/api/agent/v1/tasks/next?poll_id=")
         assert agent.telemetry.collect_due.call_count == 1
-        assert len(agent._workers) == agent.max_workers+3
+        assert len(agent._workers) == agent.max_workers + 5
     finally:
         release.set()
         agent.shutdown(timeout=3)

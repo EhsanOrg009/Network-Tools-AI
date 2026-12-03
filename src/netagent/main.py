@@ -155,8 +155,7 @@ def create_app(settings: Settings | None = None, start_monitor: bool | None = No
                 monitor.start()
             if ai_worker is not None:
                 ai_worker.start()
-            if settings.monitoring_scheduler_enabled:
-                scheduler.start()
+            scheduler.start()
             yield
         finally:
             scheduler_stopped = scheduler.stop()
@@ -206,7 +205,9 @@ def create_app(settings: Settings | None = None, start_monitor: bool | None = No
     def docs_redirect() -> RedirectResponse:
         return RedirectResponse(url="/api/docs")
 
-    app.add_middleware(EnrollmentBodyLimit, metric_max_bytes=settings.metric_max_payload_bytes)
+    screenshot_wire_limit = 4 * ((settings.screenshot_max_bytes + 2) // 3) + 64 * 1024
+    app.add_middleware(EnrollmentBodyLimit, metric_max_bytes=settings.metric_max_payload_bytes,
+                       result_max_bytes=max(screenshot_wire_limit, settings.agent_max_task_result_bytes + 64 * 1024))
     app.add_exception_handler(RequestValidationError, monitoring_validation_error)
     app.state.db = db
     app.state.settings = settings

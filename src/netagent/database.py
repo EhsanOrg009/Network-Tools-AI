@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 import sqlite3
+import time
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -579,6 +580,18 @@ _LEGACY_ORPHAN_TABLES = (
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+_TASK_SUMMARY_COLUMNS = (
+    "id, agent_id, type, status, priority, origin, created_by, created_at, created_epoch, "
+    "expires_at, expiry_epoch, timeout_seconds, dispatched_at, finished_at, duration_ms, "
+    "result_truncated, result_metadata_json, error, attempt"
+)
+_AGENT_SUMMARY_COLUMNS = (
+    "id, hostname, platform, agent_version, status, enrolled_at, enrolled_origin, revoked_at, "
+    "last_heartbeat_at, last_heartbeat_epoch, heartbeat_interval, capabilities_json, "
+    "claimed_ips_json, latest_inventory_at, notes"
+)
 
 
 class Database:
@@ -1527,7 +1540,7 @@ class Database:
     def get_agent(self, agent_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM endpoint_agents WHERE id = ?", (agent_id,)
+                f"SELECT {_AGENT_SUMMARY_COLUMNS}, token_hash FROM endpoint_agents WHERE id = ?", (agent_id,)
             ).fetchone()
         return self._agent_row_to_dict(row) if row else None
 
@@ -1550,7 +1563,7 @@ class Database:
                        heartbeat_interval, capabilities_json, claimed_ips_json,
                        latest_inventory_at
                 FROM endpoint_agents {cond}
-                ORDER BY COALESCE(last_heartbeat_epoch, 0) DESC LIMIT ? OFFSET ?
+                ORDER BY last_heartbeat_epoch DESC LIMIT ? OFFSET ?
                 """,
                 (limit, offset),
             ).fetchall()
@@ -1612,9 +1625,10 @@ class Database:
         return cur.rowcount > 0
 
     def store_inventory(
-        self, agent_id: str, payload: dict[str, Any], max_history: int = 20
+        self, agent_id: str, payload: dict[str, Any], max_history: int = 20, *, collected_epoch: float | None = None,
     ) -> None:
-        now = _now_iso()
+        now = (_now_iso() if collected_epoch is None else
+               datetime.fromtimestamp(collected_epoch, timezone.utc).isoformat(timespec="milliseconds"))
         blob = json.dumps(payload, ensure_ascii=False, default=str)
         with self._lock:
             self._conn.execute(
@@ -1626,9 +1640,9 @@ class Database:
                 """
                 UPDATE endpoint_agents SET
                     latest_inventory_json = ?, latest_inventory_at = ?
-                WHERE id = ?
+                WHERE id=? AND (? IS NULL OR latest_inventory_at IS NULL OR julianday(latest_inventory_at)<=julianday(?))
                 """,
-                (blob, now, agent_id),
+                (blob, now, agent_id, collected_epoch, now),
             )
             # bounded history per agent
             self._conn.execute(
@@ -1657,13 +1671,16 @@ class Database:
             return None
         return {"collected_at": row["latest_inventory_at"], "inventory": payload}
 
-    def list_inventory_history(self, agent_id: str, limit: int = 10) -> list[dict[str, Any]]:
+    def list_inventory_history(self, agent_id: str, limit: int = 10, *, compact: bool = False) -> list[dict[str, Any]]:
+        projection = "id, collected_at" if compact else "id, collected_at, payload_json"
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, collected_at, payload_json FROM agent_inventories"
+                f"SELECT {projection} FROM agent_inventories"
                 " WHERE agent_id = ? ORDER BY id DESC LIMIT ?",
                 (agent_id, limit),
             ).fetchall()
+        if compact:
+            return [dict(row) for row in rows]
         out = []
         for r in rows:
             try:
@@ -1675,10 +1692,10 @@ class Database:
 
     # -- network observations ---------------------------------------------------
 
-    def record_network_observations(self, agent_id: str, observations: list[dict[str, Any]]) -> None:
+    def record_network_observations(self, agent_id: str, observations: list[dict[str, Any]], *, observed_epoch: float | None = None) -> None:
         """Upsert one row per (agent, interface, cidr); refreshes last_seen."""
-        now = _now_iso()
-        now_epoch = datetime.now(timezone.utc).timestamp()
+        now_epoch = time.time() if observed_epoch is None else observed_epoch
+        now = datetime.fromtimestamp(now_epoch, timezone.utc).isoformat(timespec="milliseconds")
         with self._lock:
             for o in observations:
                 cidr = str(o.get("cidr") or "").strip()
@@ -1696,6 +1713,7 @@ class Database:
                         connected = excluded.connected,
                         last_seen = excluded.last_seen,
                         last_epoch = excluded.last_epoch
+                    WHERE excluded.last_epoch >= network_observations.last_epoch
                     """,
                     (
                         agent_id, iface, cidr,
@@ -1747,99 +1765,189 @@ class Database:
         now_epoch = datetime.now(timezone.utc).timestamp()
         expiry_epoch = now_epoch + max(1, int(ttl_seconds))
         expiry_iso = datetime.fromtimestamp(expiry_epoch, timezone.utc).isoformat(timespec="seconds")
+        session_id = command_id = None
+        if type in {"console_session", "console_command", "console_terminate"}:
+            session_id = (params or {}).get("session_id")
+            command_id = (params or {}).get("command_id")
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO agent_tasks(
                     id, agent_id, type, params_json, status, priority, origin,
                     created_by, created_at, created_epoch, expires_at,
-                    expiry_epoch, timeout_seconds
-                ) VALUES(?,?,?,?, 'pending', ?,?,?,?,?,?,?,?)
+                    expiry_epoch, timeout_seconds, console_session_id, console_command_id
+                ) VALUES(?,?,?,?, 'pending', ?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     task_id, agent_id, type,
                     json.dumps(params or {}, ensure_ascii=False, default=str),
                     priority, origin, created_by, now, now_epoch,
-                    expiry_iso, expiry_epoch, timeout_seconds,
+                    expiry_iso, expiry_epoch, timeout_seconds, session_id, command_id,
                 ),
             )
             self._commit()
         return self.get_task(task_id)  # type: ignore[return-value]
 
-    def expire_due_tasks(self, now_epoch: float | None = None) -> int:
-        """Move unclaimed/unfinished tasks past their TTL to 'expired'."""
-        now_epoch = now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp()
+    def expire_due_tasks(self, now_epoch: float | None = None, *, limit: int = 64) -> int:
+        """Expire one bounded batch without touching terminal task history."""
+        now_epoch = time.time() if now_epoch is None else now_epoch
+        now = _now_iso()
+        params = (now, now_epoch, max(1, min(500, int(limit))))
         with self._lock:
-            cur = self._conn.execute(
+            if not self._conn.execute(
+                "SELECT 1 FROM agent_tasks INDEXED BY idx_endpoint_task_due WHERE status IN ('pending','dispatched') "
+                "AND expiry_epoch IS NOT NULL AND expiry_epoch<=? LIMIT 1", (now_epoch,),
+            ).fetchone():
+                return 0
+        with self.transaction():
+            rows = self._conn.execute(
                 """
-                UPDATE agent_tasks SET status = 'expired', finished_at = ?,
-                       error = COALESCE(error, 'task expired before completion')
-                WHERE status IN ('pending', 'dispatched') AND expiry_epoch IS NOT NULL
-                      AND expiry_epoch < ?
+                UPDATE agent_tasks SET status='expired', finished_at=?,
+                    error=COALESCE(error, 'task expired before completion')
+                WHERE id IN (
+                    SELECT id FROM agent_tasks INDEXED BY idx_endpoint_task_due WHERE status IN ('pending', 'dispatched')
+                        AND expiry_epoch IS NOT NULL AND expiry_epoch <= ?
+                    ORDER BY expiry_epoch, id LIMIT ?
+                )
+                RETURNING type, console_session_id, console_command_id
                 """,
-                (_now_iso(), now_epoch),
+                params,
+            ).fetchall()
+            for row in rows:
+                self._expire_console_task(row, now)
+        return len(rows)
+
+    def _expire_console_task(self, row, now):
+        if row["type"] == "console_session" and row["console_session_id"]:
+            self._conn.execute(
+                "UPDATE console_sessions SET status='failed', closed_at=?, error='session start task expired' WHERE id=? AND status='creating'",
+                (now, row["console_session_id"]),
             )
+        elif row["type"] == "console_command" and row["console_command_id"]:
+            self._conn.execute(
+                "UPDATE console_commands SET status='failed', finished_at=?, error='command task expired' "
+                "WHERE id=? AND status IN ('queued', 'dispatched', 'running', 'cancelling')",
+                (now, row["console_command_id"]),
+            )
+        elif row["type"] == "console_terminate" and row["console_session_id"]:
+            self.update_console_session(row["console_session_id"], status="lost",
+                                        expected=("terminating",), error="console termination task expired")
+            if row["console_command_id"]:
+                self.cancel_console_tasks(row["console_session_id"], "console cancellation timed out",
+                                          command_id=row["console_command_id"])
+
+    def expire_task_if_due(self, task_id: str, now_epoch: float) -> bool:
+        with self._lock:
+            now = _now_iso()
+            row = self._conn.execute(
+                "UPDATE agent_tasks SET status='expired', finished_at=?, "
+                "error=COALESCE(error, 'task expired before completion') "
+                "WHERE id=? AND status IN ('pending', 'dispatched') AND expiry_epoch<=? "
+                "RETURNING type, console_session_id, console_command_id",
+                (now, task_id, now_epoch),
+            ).fetchall()
+            if row:
+                self._expire_console_task(row[0], now)
             self._commit()
-        return cur.rowcount
+        return bool(row)
 
     def claim_next_task(
-        self, agent_id: str, *, allowed_types: list[str], now_epoch: float | None = None
+        self, agent_id: str, *, allowed_types: list[str], now_epoch: float | None = None,
+        poll_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """Atomically move the next due pending task for this agent from
-        pending to dispatched. Returns the task or None."""
-        now_epoch = now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp()
+        """Claim an eligible task with a conditional write. Empty polls take no write lock."""
+        if not allowed_types:
+            return None
+        live_time = now_epoch is None
+        now_epoch = time.time() if live_time else now_epoch
         placeholders = ",".join("?" for _ in allowed_types)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = self._conn.execute(
-                    f"""
-                    SELECT * FROM agent_tasks
-                    WHERE agent_id = ? AND status = 'pending'
-                          AND type IN ({placeholders})
-                          AND (expiry_epoch IS NULL OR expiry_epoch >= ?)
-                    ORDER BY priority ASC, created_epoch ASC LIMIT 1
-                    """,
-                    (agent_id, *allowed_types, now_epoch),
-                ).fetchone()
-                if row is None:
-                    self._conn.execute("COMMIT")
-                    return None
-                cur = self._conn.execute(
-                    """
-                    UPDATE agent_tasks SET status = 'dispatched', dispatched_at = ?,
-                           attempt = attempt + 1
-                    WHERE id = ? AND status = 'pending'
-                    """,
-                    (_now_iso(), row["id"]),
-                )
-                if cur.rowcount != 1:
-                    self._conn.execute("COMMIT")
-                    return None
-                self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
-        return self.get_task(row["id"])
+        select = f"""
+            SELECT t.id FROM agent_tasks AS t
+            WHERE t.agent_id=? AND t.status='pending' AND t.type IN ({placeholders})
+                AND (t.expiry_epoch IS NULL OR t.expiry_epoch > ?)
+                AND (t.type!='console_command' OR t.console_session_id IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM agent_tasks AS running
+                    WHERE running.console_session_id=t.console_session_id AND running.type='console_command'
+                        AND running.status='dispatched'
+                        AND (running.expiry_epoch IS NULL OR running.expiry_epoch > ?)
+                ))
+            ORDER BY t.priority, t.created_epoch, t.id LIMIT 1
+        """
+        params = (agent_id, *allowed_types, now_epoch, now_epoch)
 
-    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        def previous_claim():
+            if poll_id:
+                return self._conn.execute(
+                    f"SELECT {_TASK_SUMMARY_COLUMNS}, params_json FROM agent_tasks "
+                    "WHERE agent_id=? AND dispatch_poll_id=?",
+                    (agent_id, poll_id),
+                ).fetchone()
+            return None
+
+        def wire_row(row):
+            if (row["status"] != "dispatched" or row["type"] not in allowed_types
+                    or (row["expiry_epoch"] is not None and row["expiry_epoch"] <= now_epoch)):
+                return None
+            return self._task_row_to_dict(row)
+
+        with self._lock:
+            previous = previous_claim()
+            if previous:
+                return wire_row(previous)
+            if self._conn.execute(select, params).fetchone() is None:
+                return None
+        with self.transaction():
+            if live_time:
+                now_epoch = time.time()
+                params = (agent_id, *allowed_types, now_epoch, now_epoch)
+            # Re-select under the writer lock so concurrent claimers can each
+            # take a different task. A timed-out replay gets the same task.
+            previous = previous_claim()
+            if previous:
+                row = previous
+            else:
+                row = self._conn.execute(
+                    f"UPDATE agent_tasks SET status='dispatched', dispatched_at=?, "
+                    f"attempt=attempt+1, dispatch_poll_id=? WHERE id=({select}) "
+                    f"RETURNING {_TASK_SUMMARY_COLUMNS}, params_json, console_session_id, console_command_id",
+                    (_now_iso(), poll_id, *params),
+                ).fetchone()
+                if row and row["type"] == "console_command" and row["console_command_id"]:
+                    self._conn.execute(
+                        "UPDATE console_commands SET status='dispatched' WHERE id=? AND status='queued'",
+                        (row["console_command_id"],),
+                    )
+                    if row["console_session_id"]:
+                        self.update_console_session(row["console_session_id"], touch=True)
+        return wire_row(row) if row else None
+
+    def get_task(self, task_id: str, *, compact: bool = False, include_params: bool = False,
+                 include_receipt: bool = True) -> dict[str, Any] | None:
+        columns = (_TASK_SUMMARY_COLUMNS + (", params_json" if include_params else "")
+                   if compact else _TASK_SUMMARY_COLUMNS + ", params_json, result_json")
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM agent_tasks WHERE id = ?", (task_id,)
+                f"SELECT {columns} FROM agent_tasks WHERE id = ?", (task_id,)
             ).fetchone()
         if row is None:
             return None
         task = self._task_row_to_dict(row)
-        receipt = self.get_task_result_receipt(task_id)
-        if receipt:
-            task["result_delivery"] = {k: receipt[k] for k in ("result_id", "received_at", "disposition")}
-            if receipt.get("late_result_json"):
-                task["late_result"] = json.loads(receipt["late_result_json"])
+        if include_receipt and task["status"] in {"succeeded", "failed", "expired", "cancelled"}:
+            receipt = self.get_task_result_receipt(task_id, include_late=not compact)
+            if receipt:
+                task["result_delivery"] = {k: receipt[k] for k in ("result_id", "received_at", "disposition")}
+                if receipt.get("late_result_json"):
+                    task["late_result"] = json.loads(receipt["late_result_json"])
         return task
 
     @staticmethod
     def _task_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
+        metadata = d.pop("result_metadata_json", None)
+        if metadata:
+            d["result_metadata"] = json.loads(metadata)
+        d.pop("console_command_id", None)
+        d.pop("console_session_id", None)
         if d.get("params_json"):
             try:
                 d["params"] = json.loads(d.pop("params_json"))
@@ -1864,6 +1972,9 @@ class Database:
         result: dict[str, Any] | None,
         error: str | None = None,
         max_result_bytes: int = 256 * 1024,
+        duration_ms: float | None = None,
+        result_metadata: dict | None = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Record a task result exactly once.
 
@@ -1874,7 +1985,7 @@ class Database:
         truncated = len(blob.encode("utf-8")) > max_result_bytes
         if truncated:
             blob = json.dumps(
-                {"truncated": True, "excerpt": blob[: max_result_bytes // 2]},
+                {"truncated": True, "excerpt": blob[: max_result_bytes // 8]},
                 ensure_ascii=False,
             )
         now = _now_iso()
@@ -1883,14 +1994,15 @@ class Database:
             cur = self._conn.execute(
                 """
                 UPDATE agent_tasks SET status = ?, finished_at = ?,
-                       result_json = ?, result_truncated = ?, error = ?
+                       result_json = ?, result_truncated = ?, error = ?, duration_ms = ?, result_metadata_json = ?
                 WHERE id = ? AND status = 'dispatched'
                 """,
-                (status, now, blob, int(truncated), error, task_id),
+                (status, now, blob, int(truncated or bool((result or {}).get("truncated"))), error,
+                 duration_ms, json.dumps(result_metadata) if result_metadata else None, task_id),
             )
             self._commit()
             accepted = cur.rowcount == 1
-        task = self.get_task(task_id) or {}
+        task = self.get_task(task_id, compact=compact, include_params=compact, include_receipt=False) or {}
         task["accepted"] = accepted
         if not accepted:
             task["rejection_reason"] = (
@@ -1901,13 +2013,76 @@ class Database:
 
     def get_result_receipt(self, result_id: str) -> dict[str, Any] | None:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM agent_result_receipts WHERE result_id = ?", (result_id,)).fetchone()
+            row = self._conn.execute(
+                "SELECT result_id, task_id, agent_id, payload_sha256, received_at, disposition "
+                "FROM agent_result_receipts WHERE result_id=?", (result_id,),
+            ).fetchone()
         return dict(row) if row else None
 
-    def get_task_result_receipt(self, task_id: str) -> dict[str, Any] | None:
+    def get_task_result_receipt(self, task_id: str, *, include_late: bool = True) -> dict[str, Any] | None:
+        columns = "result_id, task_id, agent_id, payload_sha256, received_at, disposition"
+        if include_late:
+            columns += ", late_result_json"
         with self._lock:
-            row = self._conn.execute("SELECT * FROM agent_result_receipts WHERE task_id = ?", (task_id,)).fetchone()
+            row = self._conn.execute(f"SELECT {columns} FROM agent_result_receipts WHERE task_id=?", (task_id,)).fetchone()
         return dict(row) if row else None
+
+    def get_snapshot_receipt(self, agent_id: str, kind: str, delivery_id: str):
+        with self._lock:
+            return self._conn.execute(
+                "SELECT digest, summary_json FROM agent_snapshot_receipts WHERE agent_id=? AND kind=? AND delivery_id=?",
+                (agent_id, kind, delivery_id),
+            ).fetchone()
+
+    def record_snapshot_receipt(self, agent_id: str, kind: str, delivery_id: str, digest: str, summary: dict):
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO agent_snapshot_receipts(agent_id, kind, delivery_id, digest, summary_json) VALUES (?,?,?,?,?)",
+                (agent_id, kind, delivery_id, digest, json.dumps(summary)),
+            )
+            # Retain more receipts than the Agent can have queued in one lane.
+            self._conn.execute(
+                "DELETE FROM agent_snapshot_receipts WHERE agent_id=? AND kind=? AND id < ("
+                "SELECT id FROM agent_snapshot_receipts WHERE agent_id=? AND kind=? ORDER BY id DESC LIMIT 1 OFFSET 127)",
+                (agent_id, kind, agent_id, kind),
+            )
+            self._commit()
+
+    def store_screenshot(self, task_id: str, png: bytes, *, byte_budget: int) -> bool:
+        """Caller commits the artifact with its task result and receipt."""
+        with self._lock:
+            count, size = self._conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM agent_screenshot_artifacts"
+            ).fetchone()
+            if count >= 4096 or size + len(png) > byte_budget:
+                return False
+            self._conn.execute(
+                "INSERT INTO agent_screenshot_artifacts(task_id, png, size_bytes, created_epoch) VALUES (?,?,?,?)",
+                (task_id, png, len(png), time.time()),
+            )
+            self._commit()
+        return True
+
+    def read_screenshot(self, task_id: str) -> bytes | None:
+        with self._lock:
+            row = self._conn.execute("SELECT png FROM agent_screenshot_artifacts WHERE task_id=?", (task_id,)).fetchone()
+        return row["png"] if row else None
+
+    def count_expired_screenshots(self, expires_before: float) -> int:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT COUNT(*) FROM agent_screenshot_artifacts WHERE created_epoch<?", (expires_before,),
+            ).fetchone()[0]
+
+    def purge_expired_screenshots(self, expires_before: float, limit: int) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM agent_screenshot_artifacts WHERE task_id IN (SELECT task_id "
+                "FROM agent_screenshot_artifacts WHERE created_epoch<? ORDER BY created_epoch LIMIT ?)",
+                (expires_before, limit),
+            )
+            self._commit()
+        return cur.rowcount
 
     def record_result_receipt(self, *, result_id: str, task_id: str, agent_id: str,
                               digest: str, disposition: str, late_result: dict | None = None) -> None:
@@ -1927,6 +2102,7 @@ class Database:
         task_type: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        compact: bool = True,
     ) -> tuple[list[dict[str, Any]], int]:
         where: list[str] = []
         params: list[Any] = []
@@ -1940,14 +2116,15 @@ class Database:
             where.append("type = ?")
             params.append(task_type)
         cond = ("WHERE " + " AND ".join(where)) if where else ""
+        columns = _TASK_SUMMARY_COLUMNS if compact else _TASK_SUMMARY_COLUMNS + ", params_json, result_json"
         with self._lock:
             total = self._conn.execute(
                 f"SELECT COUNT(*) AS c FROM agent_tasks {cond}", params
             ).fetchone()["c"]
             rows = self._conn.execute(
                 f"""
-                SELECT * FROM agent_tasks {cond}
-                ORDER BY created_epoch DESC LIMIT ? OFFSET ?
+                SELECT {columns} FROM agent_tasks {cond}
+                ORDER BY created_epoch DESC, id DESC LIMIT ? OFFSET ?
                 """,
                 [*params, limit, offset],
             ).fetchall()
@@ -1967,8 +2144,9 @@ class Database:
     def pending_task_count(self, agent_id: str) -> int:
         with self._lock:
             row = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM agent_tasks WHERE agent_id = ? AND status = 'pending'",
-                (agent_id,),
+                "SELECT COUNT(*) AS c FROM agent_tasks WHERE agent_id=? AND status='pending' "
+                "AND (expiry_epoch IS NULL OR expiry_epoch > ?)",
+                (agent_id, time.time()),
             ).fetchone()
         return int(row["c"])
 
@@ -3634,12 +3812,13 @@ class Database:
         samples: list[dict[str, Any]],
         *,
         retention: int = 576,
+        collected_epoch: float | None = None,
     ) -> dict[str, Any]:
         """Store one sample per interface; compute rates from the previous
         sample of the same (agent, interface). Counter resets (reboot/interface
         recreate) produce a NULL rate instead of a bogus spike."""
-        now = _now_iso()
-        now_epoch = datetime.now(timezone.utc).timestamp()
+        now_epoch = time.time() if collected_epoch is None else collected_epoch
+        now = datetime.fromtimestamp(now_epoch, timezone.utc).isoformat(timespec="milliseconds")
         stored = 0
         with self._lock:
             for s in samples:
@@ -3651,10 +3830,10 @@ class Database:
                 prev = self._conn.execute(
                     """
                     SELECT epoch, rx_bytes, tx_bytes FROM agent_traffic_samples
-                    WHERE agent_id = ? AND interface = ?
+                    WHERE agent_id = ? AND interface = ? AND epoch < ?
                     ORDER BY epoch DESC LIMIT 1
                     """,
-                    (agent_id, iface),
+                    (agent_id, iface, now_epoch),
                 ).fetchone()
                 rx_rate = tx_rate = None
                 if prev is not None:
@@ -3855,20 +4034,26 @@ class Database:
         return [self._console_session_row_to_dict(r) for r in rows]
 
     def update_console_session(
-        self, session_id: str, *, status: str | None = None, touch: bool = False
+        self, session_id: str, *, status: str | None = None, touch: bool = False,
+        expected: tuple[str, ...] = (), error: str | None = None,
     ) -> None:
         now = _now_iso()
         with self._lock:
-            if status is not None:
+            if status:
+                where = "id=?"
+                if expected:
+                    where += f" AND status IN ({','.join('?' for _ in expected)})"
                 self._conn.execute(
-                    "UPDATE console_sessions SET status = ?, closed_at = "
-                    "CASE WHEN status IN ('terminated','expired','lost') THEN ? ELSE closed_at END "
-                    "WHERE id = ?",
-                    (status, now, session_id),
+                    "UPDATE console_sessions SET status=?, error=COALESCE(?, error), "
+                    "last_active_at=CASE WHEN ? THEN ? ELSE last_active_at END, "
+                    "closed_at=CASE WHEN ? THEN COALESCE(closed_at, ?) ELSE closed_at END "
+                    f"WHERE {where}",
+                    (status, error, touch, now, status in {"terminated", "expired", "lost", "failed"},
+                     now, session_id, *expected),
                 )
-            if touch:
+            elif touch:
                 self._conn.execute(
-                    "UPDATE console_sessions SET last_active_at = ? WHERE id = ?",
+                    "UPDATE console_sessions SET last_active_at=? WHERE id=? AND status='active'",
                     (now, session_id),
                 )
             self._commit()
@@ -3876,63 +4061,76 @@ class Database:
     def count_active_console_sessions(
         self, *, actor: str | None = None, agent_id: str | None = None
     ) -> int:
-        where = ["status IN ('creating', 'active')"]
-        params: list[Any] = []
+        where = ["status IN ('creating', 'active', 'terminating')", "(expiry_epoch IS NULL OR expiry_epoch>?)"]
+        params: list[Any] = [time.time()]
         if actor:
-            where.append("actor = ?")
+            where.append("actor=?")
             params.append(actor)
         if agent_id:
-            where.append("agent_id = ?")
+            where.append("agent_id=?")
             params.append(agent_id)
         with self._lock:
             row = self._conn.execute(
-                f"SELECT COUNT(*) AS c FROM console_sessions WHERE {' AND '.join(where)}",
+                f"SELECT COUNT(*) FROM console_sessions WHERE {' AND '.join(where)}",
                 params,
             ).fetchone()
-        return int(row["c"])
+        return int(row[0])
 
-    def sweep_console_sessions(self, now_epoch: float | None = None) -> int:
-        """Mark expired (TTL) and idle console sessions. Returns the number closed."""
-        now_epoch = now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp()
-        closed = 0
+    def sweep_console_sessions(self, now_epoch: float | None = None, *, session_id=None,
+                               actor=None, limit: int = 64) -> int:
+        """Close a bounded set of expired sessions and settle their queued commands."""
+        now_epoch = time.time() if now_epoch is None else now_epoch
+        where, values = "", []
+        if session_id:
+            where, values = "AND s.id=?", [session_id]
+        elif actor:
+            where, values = "AND s.actor=?", [actor]
+        select = f"""
+            SELECT s.id FROM console_sessions AS s
+            WHERE s.status IN ('creating', 'active', 'terminating') {where}
+                AND (s.expiry_epoch <= ? OR
+                     (? - unixepoch(s.last_active_at) > s.idle_timeout_seconds
+                      AND NOT EXISTS (
+                        SELECT 1 FROM agent_tasks AS t WHERE t.console_session_id=s.id
+                          AND t.type='console_command' AND t.status='dispatched' AND t.expiry_epoch>?
+                      )))
+            LIMIT ?
+        """
+        params = (*values, now_epoch, now_epoch, now_epoch, max(1, min(limit, 500)))
         with self._lock:
-            cur1 = self._conn.execute(
-                """
-                UPDATE console_sessions SET status = 'expired',
-                       closed_at = COALESCE(closed_at, ?)
-                WHERE status IN ('creating', 'active') AND expiry_epoch < ?
-                """,
-                (_now_iso(), now_epoch),
+            if not self._conn.execute(select, params).fetchone():
+                return 0
+            with self.transaction():
+                rows = self._conn.execute(select, params).fetchall()
+                for row in rows:
+                    self.update_console_session(row["id"], status="expired")
+                    self.cancel_console_tasks(row["id"], "session expired")
+        return len(rows)
+
+    def count_pending_console_commands(self, session_id: str) -> int:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT COUNT(*) FROM console_commands WHERE session_id=? "
+                "AND status IN ('queued', 'dispatched', 'running', 'cancelling')", (session_id,),
+            ).fetchone()[0]
+
+    def cancel_console_tasks(self, session_id: str, reason: str, *, command_id: str | None = None,
+                             keep_command: str | None = None) -> None:
+        with self._lock:
+            task_filter = " AND console_command_id=?" if command_id else ""
+            command_filter = " AND id=?" if command_id else " AND id!=?" if keep_command else ""
+            self._conn.execute(
+                "UPDATE agent_tasks SET status='cancelled', error=?, finished_at=? "
+                "WHERE console_session_id=? AND type IN ('console_session', 'console_command') "
+                "AND status IN ('pending', 'dispatched')" + task_filter,
+                (reason, _now_iso(), session_id, *((command_id,) if command_id else ())),
             )
-            closed += max(cur1.rowcount, 0)
-            # idle timeout: no activity for longer than the session's configured
-            # idle window. Computed in Python (ISO timestamps, timezone offsets).
-            rows = self._conn.execute(
-                """
-                SELECT id, last_active_at, idle_timeout_seconds
-                FROM console_sessions
-                WHERE status IN ('creating', 'active')
-                  AND idle_timeout_seconds IS NOT NULL
-                  AND last_active_at IS NOT NULL
-                """
-            ).fetchall()
-            for row in rows:
-                try:
-                    last = datetime.fromisoformat(str(row["last_active_at"]))
-                    idle_s = int(row["idle_timeout_seconds"])
-                except (TypeError, ValueError):
-                    continue
-                if last.tzinfo is None:
-                    last = last.replace(tzinfo=timezone.utc)
-                if (now_epoch - last.timestamp()) > idle_s:
-                    cur2 = self._conn.execute(
-                        "UPDATE console_sessions SET status = 'expired', "
-                        "closed_at = COALESCE(closed_at, ?) WHERE id = ? AND status IN ('creating', 'active')",
-                        (_now_iso(), row["id"]),
-                    )
-                    closed += max(cur2.rowcount, 0)
+            self._conn.execute(
+                "UPDATE console_commands SET status='cancelled', error=?, finished_at=? "
+                "WHERE session_id=? AND status IN ('queued', 'dispatched', 'running', 'cancelling')" + command_filter,
+                (reason, _now_iso(), session_id, *((command_id or keep_command,) if command_id or keep_command else ())),
+            )
             self._commit()
-        return closed
 
     def next_console_seq(self, session_id: str) -> int:
         with self._lock:
@@ -4003,17 +4201,14 @@ class Database:
         return cur.rowcount > 0
 
     def list_console_commands(
-        self, session_id: str, *, limit: int = 50, offset: int = 0
+        self, session_id: str, *, limit: int = 50, offset: int = 0, after_seq: int = 0,
     ) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                """
-                SELECT * FROM console_commands WHERE session_id = ?
-                ORDER BY seq ASC LIMIT ? OFFSET ?
-                """,
-                (session_id, limit, offset),
+                "SELECT * FROM console_commands WHERE session_id=? AND seq>? ORDER BY seq LIMIT ? OFFSET ?",
+                (session_id, after_seq, limit, offset),
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(row) for row in rows]
 
     # =========================================================================
     # Event Observability, Duplicate Ingestion Stats & Retention (v12)

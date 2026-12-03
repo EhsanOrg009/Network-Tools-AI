@@ -1293,6 +1293,7 @@ def get_agent(
     request: Request,
     agent_id: str = Path(description="شناسه‌ی عامل.", examples=["agt_9f2c41ba07c3"]),
     inventory: bool = Query(False, description="افزودن تاریخچه‌ی inventory (اختیاری)."),
+    inventory_history: bool = Query(True, description="در صورت درخواست inventory تاریخچه نیز ارسال شود."),
     authorization: str | None = Header(
         default=None,
         description=(
@@ -1317,7 +1318,8 @@ def get_agent(
     out: dict[str, Any] = {"agent": agent_public_view(agent, settings)}
     if inventory:
         out["inventory"] = db.get_latest_inventory(agent_id)
-        out["inventory_history"] = db.list_inventory_history(agent_id, limit=10)
+        if inventory_history:
+            out["inventory_history"] = db.list_inventory_history(agent_id, limit=10)
     return out
 
 
@@ -1615,6 +1617,7 @@ def list_tasks(
 def get_task(
     request: Request,
     task_id: str = Path(description="شناسه‌ی تسک.", examples=["task_5b1e0a9c77d2f103"]),
+    compact: bool = Query(False, description="خلاصهٔ وضعیت بدون خروجی تسک."),
     authorization: str | None = Header(
         default=None,
         description=(
@@ -1633,9 +1636,11 @@ def get_task(
 ) -> dict[str, Any]:
     db, _ = _ctx(request)
     _guard(request, authorization, x_admin_actor)
-    task = db.get_task(task_id)
+    task = db.get_task(task_id, compact=True, include_params=not compact)
     if task is None:
         raise HTTPException(status_code=404, detail="task not found")
+    if not compact and task["type"] != "screen_capture":
+        return db.get_task(task_id) or task
     return task
 
 
@@ -1823,26 +1828,39 @@ def request_screenshot(
             status_code=400,
             detail="عامل مقصد قابلیت screenshot را اعلام نکرده است (اجرای عامل با --allow-screenshot).",
         )
-    task_id = task_service.new_task_id()
-    db.create_task(
-        task_id=task_id,
-        agent_id=agent_id,
-        type="screen_capture",
-        params={"note": "on-demand screenshot by administrator"},
-        origin="admin",
-        created_by=actor,
-        timeout_seconds=60,
-        ttl_seconds=300,
-        priority=2,
-    )
-    db.record_audit(actor=actor, action="screenshot.request", target=agent_id,
-                    detail={"task_id": task_id})
+    with db.transaction():
+        if db.pending_task_count(agent_id) >= 100:
+            raise HTTPException(status_code=409, detail="agent task queue is full")
+        existing, _ = db.list_tasks(agent_id=agent_id, task_type="screen_capture", limit=1)
+        current = existing[0] if existing else None
+        if (current and current["status"] in {"pending", "dispatched"}
+                and current["expiry_epoch"] > time.time()):
+            if current["created_by"] != actor:
+                raise HTTPException(status_code=409, detail="another screenshot is in progress")
+            task_id = current["id"]
+            status = current["status"]
+        else:
+            task_id = task_service.new_task_id()
+            status = "pending"
+            db.create_task(
+                task_id=task_id,
+                agent_id=agent_id,
+                type="screen_capture",
+                params={"max_image_bytes": settings.screenshot_max_bytes},
+                origin="admin",
+                created_by=actor,
+                timeout_seconds=60,
+                ttl_seconds=300,
+                priority=2,
+            )
+            db.record_audit(actor=actor, action="screenshot.request", target=agent_id,
+                            detail={"task_id": task_id})
     return {
         "task_id": task_id,
         "agent_id": agent_id,
         "type": "screen_capture",
-        "status": "pending",
-        "poll": f"GET /api/admin/v1/tasks/{task_id}",
+        "status": status,
+        "poll": f"GET /api/admin/v1/tasks/{task_id}?compact=true",
     }
 
 
@@ -1894,35 +1912,29 @@ def fetch_screenshot(
         ),
     ),
 ) -> Any:
-    import base64 as _b64
+    from fastapi.responses import Response
 
-    from fastapi.responses import Response as _Response
-
-    db, _settings = _ctx(request)
+    db, settings = _ctx(request)
     _guard(request, authorization, x_admin_actor)
-    task = db.get_task(task_id)
-    if task is None or task.get("agent_id") != agent_id:
+    task = db.get_task(task_id, compact=True, include_receipt=False)
+    if task is None or task["agent_id"] != agent_id or task["type"] != "screen_capture":
         raise HTTPException(status_code=404, detail="task not found")
-    if task.get("type") != "screen_capture":
-        raise HTTPException(status_code=400, detail="task is not a screen_capture")
-    if task.get("status") != "succeeded":
-        if task.get("status") == "failed" and task.get("error"):
-            raise HTTPException(status_code=409, detail=str(task["error"]))
-        raise HTTPException(
-            status_code=409,
-            detail=f"screenshot task status is '{task.get('status')}'",
-        )
-    result = task.get("result") or {}
-    data = result.get("data_base64")
-    if not result.get("ok") or not data:
-        raise HTTPException(status_code=409,
-                            detail=result.get("error") or "تصویری در نتیجه‌ی تسک نیست.")
-    try:
-        png = _b64.b64decode(str(data))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail="تصویر ذخیره‌شده قابل رمزگشایی نیست.") from exc
-    return _Response(content=png, media_type="image/png",
-                     headers={"Cache-Control": "no-store"})
+    if task["status"] != "succeeded":
+        raise HTTPException(status_code=409, detail=task.get("error") or f"screenshot task status is '{task['status']}'")
+    png = db.read_screenshot(task_id)
+    if png is None:
+        if task.get("result_metadata"):
+            raise HTTPException(status_code=410, detail="screenshot artifact is no longer available")
+        # Older successful task rows remain readable through the same binary
+        # endpoint. A truncated legacy payload cannot produce a valid PNG.
+        legacy = (db.get_task(task_id, include_receipt=False) or {}).get("result") or {}
+        try:
+            png, _ = task_service.decode_screenshot(legacy, max(settings.screenshot_max_bytes, 6 * 1024 * 1024))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="stored legacy screenshot is invalid or incomplete") from exc
+    return Response(png, media_type="image/png", headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -1981,7 +1993,6 @@ def create_console_session(
     agent = db.get_agent(agent_id)
     if agent is None or agent.get("status") == "revoked":
         raise HTTPException(status_code=404, detail="agent not found")
-    console_service.sweep(db)
     try:
         session = console_service.create_session(
             db, settings, agent=agent, actor=actor, ttl_seconds=body.ttl_seconds,
@@ -2010,6 +2021,7 @@ def list_console_sessions(
     agent_id: str | None = Query(None, description="فیلتر عامل."),
     status: str | None = Query(None, description="فیلتر وضعیت."),
     limit: int = Query(50, ge=1, le=200, description="حداکثر تعداد ردیف."),
+    offset: int = Query(0, ge=0, description="تعداد نشست‌هایی که در صفحه‌بندی رد می‌شوند."),
     authorization: str | None = Header(
         default=None,
         description=(
@@ -2028,8 +2040,7 @@ def list_console_sessions(
 ) -> dict[str, Any]:
     db, _ = _ctx(request)
     actor = _guard(request, authorization, x_admin_actor)
-    console_service.sweep(db)
-    return {"items": db.list_console_sessions(agent_id=agent_id, status=status, limit=limit)}
+    return {"items": db.list_console_sessions(agent_id=agent_id, actor=actor, status=status, limit=limit, offset=offset)}
 
 
 @router.get(
@@ -2058,6 +2069,7 @@ def get_console_session(
     request: Request,
     session_id: str = Path(description="شناسه‌ی نشست.", examples=["con_a1b2c3d4e5f6"]),
     commands_limit: int = Query(50, ge=1, le=200, description="حداکثر تعداد دستور برگشتی."),
+    after_seq: int = Query(0, ge=0, description="فقط دستورهای بعد از این شماره."),
     authorization: str | None = Header(
         default=None,
         description=(
@@ -2076,14 +2088,15 @@ def get_console_session(
 ) -> dict[str, Any]:
     db, settings = _ctx(request)
     actor = _guard(request, authorization, x_admin_actor)
-    console_service.sweep(db)
     try:
         session = console_service.get_owned_session(db, session_id, actor)
+        if db.sweep_console_sessions(session_id=session_id):
+            session = console_service.get_owned_session(db, session_id, actor)
     except console_service.ConsoleError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {
         "session": session,
-        "commands": db.list_console_commands(session_id, limit=commands_limit),
+        "commands": db.list_console_commands(session_id, limit=commands_limit, after_seq=after_seq),
     }
 
 
@@ -2673,6 +2686,7 @@ def retention_preview(
         keep_non_alert_events_days=body.keep_non_alert_events_days,
         keep_metric_samples_days=body.keep_metric_samples_days,
         keep_finished_background_jobs_days=body.keep_finished_background_jobs_days,
+        keep_screenshot_artifacts_days=body.keep_screenshot_artifacts_days,
         keep_ai_activity_records=body.keep_ai_activity_records,
         batch_size=body.batch_size, max_batches=body.max_batches,
         dry_run=True,
@@ -2718,6 +2732,7 @@ def retention_apply(
         keep_non_alert_events_days=body.keep_non_alert_events_days,
         keep_metric_samples_days=body.keep_metric_samples_days,
         keep_finished_background_jobs_days=body.keep_finished_background_jobs_days,
+        keep_screenshot_artifacts_days=body.keep_screenshot_artifacts_days,
         keep_ai_activity_records=body.keep_ai_activity_records,
         batch_size=body.batch_size, max_batches=body.max_batches,
         dry_run=False,

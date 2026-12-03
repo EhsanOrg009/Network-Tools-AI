@@ -128,7 +128,11 @@ def _register_request(
             expiry_epoch=ttl_epoch,
         )
         return db.get_enrollment_request(existing["id"])  # type: ignore[return-value]
-    if existing and existing["status"] in (STATUS_ENROLLED, STATUS_APPROVED):
+    if existing and existing["status"] == STATUS_APPROVED:
+        return existing
+    if existing and existing["status"] == STATUS_REJECTED and existing["id"] == request_id:
+        return existing  # A lost announce response must not undo an administrator's rejection.
+    if existing and existing["status"] == STATUS_ENROLLED:
         enrolled_agent = db.get_agent(existing.get("enrolled_agent_id") or "")
         if enrolled_agent is not None and enrolled_agent.get("status") != "revoked":
             # already completed for this endpoint identity: re-registration after
@@ -182,10 +186,12 @@ def _register_request(
     return request
 
 
-def claim_request(db: Database, settings: Settings, *, request_id: str, identity_key: str) -> dict[str, Any]:
+def claim_request(db: Database, settings: Settings, *, request_id: str, identity_key: str,
+                  credential_hash: str | None = None) -> dict[str, Any]:
     """Commit issuance, request state and the enrollment audit atomically."""
     with db.transaction():
-        return _claim_request(db, settings, request_id=request_id, identity_key=identity_key)
+        return _claim_request(db, settings, request_id=request_id, identity_key=identity_key,
+                              credential_hash=credential_hash)
 
 
 def _claim_request(
@@ -194,9 +200,12 @@ def _claim_request(
     *,
     request_id: str,
     identity_key: str,
+    credential_hash: str | None,
 ) -> dict[str, Any]:
     """Agent polls its request status. When APPROVED and the identity key
     matches the registered hash, issue the permanent credential exactly once."""
+    if not settings.allow_auto_registration:
+        raise ClaimError("ثبت‌نام خودکار روی این سرور غیرفعال است (ALLOW_AUTO_REGISTRATION).")
     request = db.get_enrollment_request(request_id)
     if request is None:
         raise ClaimError("درخواست ثبت‌نام یافت نشد.")
@@ -217,6 +226,9 @@ def _claim_request(
         return {"status": STATUS_EXPIRED,
                 "note": "درخواست منقضی شده است؛ ثبت‌نام را دوباره انجام دهید."}
     if status == STATUS_ENROLLED:
+        agent_id = request.get("enrolled_agent_id")
+        if credential_hash and agent_id and db.get_agent_id_by_token_hash(credential_hash) == agent_id:
+            return {"status": STATUS_ENROLLED, "agent_id": agent_id, "credential_prepared": True}
         return {"status": STATUS_ENROLLED,
                 "agent_id": request.get("enrolled_agent_id"),
                 "note": "ثبت‌نام قبلاً تکمیل شده است؛ اعتبارنامه فقط یک‌بار صادر می‌شود."}
@@ -225,13 +237,19 @@ def _claim_request(
         from netagent.security import generate_token
 
         agent_id = generate_agent_id(db)
-        token = generate_token("agt")
+        # For a prepared credential, the only transmitted value is its hash.
+        # A repeat claim proves possession of the original identity and
+        # confirms the same credential without minting or returning a secret.
+        token = None if credential_hash else generate_token("agt")
+        token_hash = credential_hash or hash_secret(token)
+        if credential_hash and db.get_agent_id_by_token_hash(credential_hash):
+            raise ClaimError("اعتبارنامهٔ پیشنهادی قبلاً استفاده شده است.")
         caps = ["inventory", "connectivity_diagnostic", "service_inventory",
                 "network_configuration", "approved_network_diagnostic"]
         outcome, existing = db.complete_enrollment_request(
             request["id"],
             agent_id=agent_id,
-            token_hash=hash_secret(token),
+            token_hash=token_hash,
             hostname=request.get("hostname"),
             platform_os_family=(request.get("platform") or {}).get("os_family"),
             agent_version=request.get("agent_version"),
@@ -250,5 +268,6 @@ def _claim_request(
                     "hostname": request.get("hostname"),
                     "origin": "auto-registration"},
         )
-        return {"status": STATUS_APPROVED, "agent_id": agent_id, "agent_token": token}
+        credential = {"credential_prepared": True} if credential_hash else {"agent_token": token}
+        return {"status": STATUS_APPROVED, "agent_id": agent_id, **credential}
     raise ClaimError(f"وضعیت نامشخص: {status}")

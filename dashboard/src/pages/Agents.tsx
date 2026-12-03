@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import type { AgentSummary } from "../lib/types";
 import { faNum, fmtAgo, fmtDateTime } from "../lib/format";
 import { Card, StatCard, EmptyState, ErrorState, SkeletonRows, StatusPill, TechChip, ConfirmDialog } from "../components/ui";
 import { IconSearch, IconAgents, IconHeartbeat, IconOff } from "../components/icons";
+import { usePolling } from "../lib/polling";
 import { useToast } from "../components/toast";
 
 type SortKey = "status" | "hostname" | "platform" | "enrolled_at" | "last_heartbeat_at";
@@ -24,17 +25,16 @@ export default function AgentsPage() {
   const toast = useToast();
   const navigate = useNavigate();
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal: AbortSignal) => {
     try {
-      setError(null);
-      const d = await api.get<{ items: AgentSummary[] }>("/api/admin/v1/agents?include_revoked=true&limit=500");
-      setAgents(d.items);
+      const d = await api.get<{ items: AgentSummary[] }>("/api/admin/v1/agents?include_revoked=true&limit=500", { signal });
+      if (!signal.aborted) { setAgents(d.items); setError(null); }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "خطای ناشناخته");
+      if (!signal.aborted) setError(e instanceof Error ? e.message : "خطای ناشناخته");
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load, refreshKey]);
+  usePolling(load, 30000, true, refreshKey);
 
   const filtered = useMemo(() => {
     let items = [...(agents ?? [])];

@@ -4,7 +4,7 @@
  * All sections label the data SOURCE (agent-declared vs core-derived).
  */
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api } from "../lib/api";
 import type { AgentSummary, InventoryData, TaskRow, AuditRow } from "../lib/types";
@@ -57,23 +57,36 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
 
   const load = useCallback(async (signal: AbortSignal) => {
     try {
-      setError(null);
-      const [d, t, a] = await Promise.all([
-        api.get<AgentBundle>(`/api/admin/v1/agents/${agentId}?inventory=true`, { signal }),
-        api.get<{ items: TaskRow[] }>(`/api/admin/v1/tasks?agent_id=${agentId}&limit=50`, { signal }),
-        api.get<{ items: AuditRow[] }>("/api/admin/v1/audit?limit=300", { signal }),
-      ]);
-      if (signal.aborted) return;
-      setBundle(d);
-      setTasks(t.items);
-      setAudit(a.items.filter((x) => (x.target ?? "").includes(agentId)).slice(0, 40));
+      const data = await api.get<AgentBundle>(`/api/admin/v1/agents/${agentId}?inventory=true&inventory_history=false`, { signal });
+      if (!signal.aborted) { setBundle(data); setError(null); }
     } catch (e) {
-      if (signal.aborted) return;
-      setError(e instanceof Error ? e.message : "خطای ناشناخته");
+      if (!signal.aborted) setError(e instanceof Error ? e.message : "خطای ناشناخته");
     }
   }, [agentId]);
-
   usePolling(load, 10000, true, refreshKey);
+
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const showTasks = ["activity", "diagnostics", "manage"].includes(tab);
+  const showAudit = tab === "activity";
+  const loadHistory = useCallback(async (signal: AbortSignal) => {
+    if (!showTasks) return;
+    setHistoryError(null);
+    const request = async <T,>(path: string, update: (payload: T) => void) => {
+      try {
+        const data = await api.get<T>(path, { signal });
+        if (!signal.aborted) update(data);
+      } catch (e) {
+        if (!signal.aborted) setHistoryError(e instanceof Error ? e.message : "خطا در دریافت تاریخچه");
+      }
+    };
+    await Promise.all([
+      request<{items: TaskRow[]}>(`/api/admin/v1/tasks?agent_id=${agentId}&limit=50`, data => setTasks(data.items)),
+      showAudit && request<{items: AuditRow[]}>("/api/admin/v1/audit?limit=300", data => {
+        setAudit(data.items.filter(row => (row.target ?? "").includes(agentId)).slice(0, 40));
+      }),
+    ]);
+  }, [agentId, showTasks, showAudit]);
+  usePolling(loadHistory, 10000, showTasks, refreshKey);
 
   async function requestTask(type: string) {
     setBusyTask(type);
@@ -165,6 +178,7 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
         ))}
       </div>
 
+      {showTasks && historyError && <p role="alert">{historyError}</p>}
       {tab === "performance" && <>
         {error && <p role="alert">تازه‌سازی اطلاعات عامل ناموفق بود. {error}</p>}
         <EndpointPerformance agent={a} inventory={ifaces} />
@@ -316,30 +330,15 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
             </div>
           </Card>
           <Card title="نتایج قابل استناد — منبع: نتایج تسک پاس‌داده‌شده" pad={false}>
-            {tasks !== null && tasks.some((t) => t.result && Object.keys(t.result).length && t.error === undefined) ? (
-              <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-                {tasks.filter((t) => t.result && Object.keys(t.result as object).length).slice(0, 6).map((t) => (
-                  <details key={t.id} className="card" style={{ padding: 12 }}>
-                    <summary style={{ cursor: "pointer", fontSize: 13 }}>
-                      {TASK_TYPE_FA[t.type] ?? t.type} — <StatusPill state={t.status} />
-                    </summary>
-                    <pre className="code-block" style={{ marginTop: 8 }}>
-                      {JSON.stringify({ params: t.params, result: t.result, error: t.error }, null, 2)}
-                    </pre>
-                  </details>
-                ))}
-              </div>
-            ) : tasks !== null && tasks.some((t) => t.error) ? (
-              <div className="card-pad">
-                {tasks.filter((t) => t.error).slice(0, 5).map((t) => (
-                  <div key={t.id} className="small" style={{ color: "var(--danger)", marginBottom: 6 }}>
-                    {t.type}: <span className="technical">{t.error}</span>
-                  </div>
-                ))}
-              </div>
-            ) : tasks !== null ? (
-              <EmptyState title="نتیجه‌ی تشخیصی ثبت نشده" hint="پس از درخواست تسک تشخیصی، نتایج همین‌جا می‌آیند." />
-            ) : <SkeletonRows rows={3} />}
+            {tasks === null ? <SkeletonRows rows={3} /> : (() => {
+              const completed = tasks.filter(t => Object.prototype.hasOwnProperty.call(TASK_TYPE_FA, t.type) &&
+                ["succeeded", "failed", "expired", "cancelled"].includes(t.status)).slice(0, 6);
+              return completed.length ? (
+                <div style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+                  {completed.map(task => <DiagnosticResult key={task.id} task={task} />)}
+                </div>
+              ) : <EmptyState title="نتیجه‌ی تشخیصی ثبت نشده" hint="پس از درخواست تسک تشخیصی، نتایج همین‌جا می‌آیند." />;
+            })()}
           </Card>
         </div>
       )}
@@ -410,5 +409,35 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
         onCancel={() => setRevokeOpen(false)}
       />
     </div>
+  );
+}
+
+function DiagnosticResult({ task }: { task: TaskRow }) {
+  const [open, setOpen] = useState(false);
+  const [detail, setDetail] = useState<TaskRow | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open || detail) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setError(null);
+    api.get<TaskRow>(`/api/admin/v1/tasks/${task.id}`, { signal }).then(result => {
+      if (!signal.aborted) setDetail(result);
+    }, failure => {
+      if (!signal.aborted) setError(failure instanceof Error ? failure.message : "خطا در دریافت نتیجه");
+    });
+    return () => controller.abort();
+  }, [open, detail, task.id]);
+  return (
+    <details className="card" style={{ padding: 12 }} onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary style={{ cursor: "pointer", fontSize: 13 }}>
+        {TASK_TYPE_FA[task.type] ?? task.type} — <StatusPill state={task.status} />
+      </summary>
+      {open && (detail ? (
+        <pre className="code-block" style={{ marginTop: 8 }}>
+          {JSON.stringify({ params: detail.params, result: detail.result, error: detail.error }, null, 2)}
+        </pre>
+      ) : error ? <p role="alert">{error}</p> : <SkeletonRows rows={2} />)}
+    </details>
   );
 }

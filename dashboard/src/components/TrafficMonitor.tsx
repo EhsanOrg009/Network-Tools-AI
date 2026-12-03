@@ -5,8 +5,9 @@
  * hosts' traffic).
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { api } from "../lib/api";
+import { usePolling } from "../lib/polling";
 import { faNum, fmtDateTime } from "../lib/format";
 import { Card, EmptyState, ErrorState, SkeletonRows } from "./ui";
 import { TrendChart, CHART_COLORS } from "./charts";
@@ -41,17 +42,17 @@ export default function TrafficMonitor({ agentId }: { agentId: string }) {
   const [hours, setHours] = useState(24);
   const [refreshKey, setRefresh] = useState(0);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal: AbortSignal) => {
     try {
       setError(null);
-      const d = await api.get<TrafficBundle>(`/api/admin/v1/agents/${agentId}/traffic?hours=${hours}`);
-      setData(d);
+      const d = await api.get<TrafficBundle>(`/api/admin/v1/agents/${agentId}/traffic?hours=${hours}`, { signal });
+      if (!signal.aborted) setData(d);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "خطای ناشناخته");
+      if (!signal.aborted) setError(e instanceof Error ? e.message : "خطای ناشناخته");
     }
   }, [agentId, hours]);
 
-  useEffect(() => { void load(); }, [load, refreshKey]);
+  usePolling(load, 30000, false, refreshKey);
 
   const interfaces = useMemo(() => {
     const set = new Set<string>();
@@ -75,10 +76,7 @@ export default function TrafficMonitor({ agentId }: { agentId: string }) {
     return [...byTs.values()];
   }, [data, iface]);
 
-  const latestConns = useMemo(() => {
-    if (iface !== "all") return data?.latest?.connections ?? [];
-    return data?.latest?.connections ?? [];
-  }, [data, iface]);
+  const latestConns = data?.latest?.connections ?? [];
 
   const lastAt = data?.latest?.ts ?? null;
 

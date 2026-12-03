@@ -30,13 +30,15 @@ class RetentionPolicy:
     keep_metric_samples_days: int | None = 30
     keep_finished_background_jobs_days: int | None = 14
     keep_ai_activity_records: int | None = 1000
+    keep_screenshot_artifacts_days: int | None = None
     batch_size: int = 500
     max_batches: int = 1
     dry_run: bool = True
     confirmed: bool = False
 
     def __post_init__(self):
-        for name in ("keep_non_alert_events_days", "keep_metric_samples_days", "keep_finished_background_jobs_days"):
+        for name in ("keep_non_alert_events_days", "keep_metric_samples_days", "keep_finished_background_jobs_days",
+                     "keep_screenshot_artifacts_days"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or not 1 <= value <= 3650):
                 raise ValueError(f"{name} must be null or an integer between 1 and 3650")
@@ -62,12 +64,16 @@ class RetentionManager:
     }
 
     def _counts(self, policy: RetentionPolicy, now_epoch: float | None = None):
-        return self.db.preview_retention_counts(
+        counts = self.db.preview_retention_counts(
             keep_non_alert_events_days=policy.keep_non_alert_events_days,
             keep_metric_samples_days=policy.keep_metric_samples_days,
             keep_background_jobs_days=policy.keep_finished_background_jobs_days,
             keep_ai_activity_records=policy.keep_ai_activity_records, now_epoch=now_epoch,
         )
+        if policy.keep_screenshot_artifacts_days is not None:
+            cutoff = (now_epoch if now_epoch is not None else time.time()) - policy.keep_screenshot_artifacts_days * 86400
+            counts["eligible_screenshot_artifacts"] = self.db.count_expired_screenshots(cutoff)
+        return counts
 
     def preview(self, policy: RetentionPolicy) -> dict[str, Any]:
         """Preview how many rows are eligible for retention without deleting anything."""
@@ -111,6 +117,11 @@ class RetentionManager:
                 if policy.keep_ai_activity_records is not None:
                     deleted["ai_activity_pruned"] = self.db.prune_ai_activity(
                         keep=policy.keep_ai_activity_records, batch_size=policy.batch_size, max_batches=policy.max_batches,
+                    )
+                if policy.keep_screenshot_artifacts_days is not None:
+                    cutoff = now_epoch - policy.keep_screenshot_artifacts_days * 86400
+                    deleted["screenshot_artifacts"] = self.db.purge_expired_screenshots(
+                        cutoff, min(32, policy.batch_size * policy.max_batches),
                     )
                 remaining = self._counts(policy, now_epoch)
                 self.db.record_audit(

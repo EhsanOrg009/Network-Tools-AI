@@ -296,6 +296,7 @@ def test_cancel_command_queues_terminate_task(full_client):
     r2 = full_client.post(f"/api/admin/v1/console/sessions/{sid}/commands",
                           json={"code": "pass"}, headers=_admin())
     command_id = r2.json()["id"]
+    assert claim_over_http(full_client, agent_token)["type"] == "console_command"
     r3 = full_client.post(
         f"/api/admin/v1/console/sessions/{sid}/commands/{command_id}/cancel",
         headers=_admin())
@@ -304,7 +305,7 @@ def test_cancel_command_queues_terminate_task(full_client):
     # the cancel spawns a signed console_terminate task on the same channel
     message = claim_over_http(full_client, agent_token)
     assert message is not None
-    assert message["type"] in ("console_terminate", "console_command")
+    assert message["type"] == "console_terminate"
 
 
 def test_duplicate_command_result_rejected(full_client):

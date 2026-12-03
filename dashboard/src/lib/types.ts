@@ -104,6 +104,7 @@ export interface ConsoleSession {
   expires_at: string | null;
   idle_timeout_seconds: number | null;
   last_active_at: string | null;
+  error?: string | null;
 }
 
 export interface ConsoleCommand {

@@ -29,9 +29,19 @@ export function RemoteConsole({ agentId, agentLabel }: Props) {
   const taRef = useRef<HTMLTextAreaElement>(null);
   const toast = useToast();
 
+  const cursor = useRef(0);
+  const opening = useRef(false);
+  const submitting = useRef(false);
+  const [pollKey, setPollKey] = useState(0);
+  const [sending, setSending] = useState(false);
+
   /* --- create / attach session ------------------------------------------- */
 
   const openSession = useCallback(async () => {
+    if (opening.current) return;
+    opening.current = true;
+    cursor.current = 0;
+    setCommands([]);
     setConnecting(true);
     setPollErr(null);
     try {
@@ -44,6 +54,7 @@ export function RemoteConsole({ agentId, agentLabel }: Props) {
     } catch (e) {
       setPollErr(e instanceof ApiError ? e.detail : "ایجاد نشست ناموفق بود.");
     } finally {
+      opening.current = false;
       setConnecting(false);
     }
   }, [agentId, toast]);
@@ -75,70 +86,82 @@ export function RemoteConsole({ agentId, agentLabel }: Props) {
 
   /* --- poll session + running commands ------------------------------------ */
 
-  const hasRunning = commands.some((c) => c.status === "queued" || c.status === "dispatched" || c.status === "running");
+  const pending = (command: Cmd) => ["queued", "dispatched", "running", "cancelling"].includes(command.status);
+  const hasRunning = commands.some(pending);
+  const sessionId = session?.id;
+  const live = session && ["creating", "active", "terminating"].includes(session.status);
 
   useEffect(() => {
-    if (!session) return;
-    let stop = false;
+    if (!sessionId || !live) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     let timer: number | undefined;
+    let reading = false;
     const poll = async () => {
+      if (signal.aborted || document.hidden || reading) return;
+      reading = true;
       try {
-        const d = await api.get<{ session: ConsoleSession; commands: Cmd[] }>(
-          `/api/admin/v1/console/sessions/${session.id}?commands_limit=200`,
+        const data = await api.get<{ session: ConsoleSession; commands: Cmd[] }>(
+          `/api/admin/v1/console/sessions/${sessionId}?commands_limit=50&after_seq=${cursor.current}`, { signal },
         );
-        if (stop) return;
-        setCommands(d.commands ?? []);
-        setSession((s) => (s ? { ...s, status: d.session.status } : d.session));
-        setPollErr(null);
-        const delay = (d.commands ?? []).some(
-          (c) => ["queued", "dispatched", "running"].includes(c.status),
-        ) ? 800 : 4000;
-        timer = window.setTimeout(poll, delay);
-      } catch (e) {
-        if (stop) return;
-        const err = e instanceof ApiError ? e : null;
-        if (err && (err.status === 404 || err.status === 410)) {
+        if (signal.aborted) return;
+        const received = data.commands ?? [];
+        for (const cmd of received) {
+          if (pending(cmd)) break;
+          cursor.current = Math.max(cursor.current, cmd.seq);
+        }
+        if (received.length) setCommands(current => {
+          const merged = new Map(current.map(command => [command.id, command]));
+          for (const command of received) merged.set(command.id, command);
+          return [...merged.values()].sort((left, right) => left.seq - right.seq).slice(-200);
+        });
+        setSession(data.session);
+        setPollErr(data.session.error ?? null);
+        if (["creating", "active", "terminating"].includes(data.session.status)) {
+          const wait = data.session.status !== "active" || received.some(pending) ? 1000 : 8000;
+          timer = window.setTimeout(poll, wait);
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        const failure = error instanceof ApiError ? error : null;
+        if (failure && (failure.status === 404 || failure.status === 410)) {
           setSession(null);
           setPollErr("نشست تمام شد (انقضای idle یا بسته‌شدن توسط سرور).");
           return;
         }
-        setPollErr(err?.detail ?? "ارتباط با سرور قطع شد؛ تلاش دوباره…");
+        setPollErr(failure?.detail ?? "ارتباط با سرور قطع شد؛ تلاش دوباره…");
         timer = window.setTimeout(poll, 4000);
-      }
+      } finally { reading = false; }
     };
+    const visible = () => {
+      window.clearTimeout(timer);
+      if (!document.hidden) void poll();
+    };
+    document.addEventListener("visibilitychange", visible);
     void poll();
-    return () => { stop = true; if (timer) window.clearTimeout(timer); };
-  }, [session?.id]);
-
-  /* --- submit -------------------------------------------------------------- */
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visible);
+    };
+  }, [sessionId, live, pollKey]);
 
   async function execute() {
-    if (!session || !code.trim()) return;
-    const thisCode = code;
-    setCode("");
+    if (!session || session.status !== "active" || !code.trim() || submitting.current) return;
+    submitting.current = true;
+    setSending(true);
     try {
-      await api.post(`/api/admin/v1/console/sessions/${session.id}/commands`, { code: thisCode });
-      setCommands((c) => [
-        ...c,
-        {
-          id: "optimistic",
-          session_id: session.id,
-          seq: c.length + 1,
-          status: "queued",
-          code: thisCode,
-          submitted_at: new Date().toISOString(),
-          finished_at: null,
-          stdout: null,
-          stderr: null,
-          result_repr: null,
-          error: null,
-          duration_ms: null,
-          truncated: false,
-        },
-      ]);
-    } catch (e) {
-      toast.push(e instanceof ApiError ? e.detail : "ارسال دستور ناموفق بود.", "error");
+      const command = await api.post<Cmd>(`/api/admin/v1/console/sessions/${session.id}/commands`, { code });
+      setCode("");
+      setCommands(current => current.some(entry => entry.id === command.id)
+        ? current
+        : [...current, command].sort((left, right) => left.seq - right.seq).slice(-200));
+      setPollKey(value => value + 1);
+    } catch (error) {
+      toast.push(error instanceof ApiError ? error.detail : "ارسال دستور ناموفق بود.", "error");
     } finally {
+      submitting.current = false;
+      setSending(false);
       taRef.current?.focus();
     }
   }
@@ -147,6 +170,7 @@ export function RemoteConsole({ agentId, agentLabel }: Props) {
     if (!session) return;
     try {
       await api.post(`/api/admin/v1/console/sessions/${session.id}/commands/${cmd.id}/cancel`, {});
+      setPollKey(value => value + 1);
       toast.push("درخواست لغو ارسال شد.", "info");
     } catch (e) {
       toast.push(e instanceof ApiError ? e.detail : "لغو ناموفق بود.", "error");
@@ -268,7 +292,7 @@ export function RemoteConsole({ agentId, agentLabel }: Props) {
               }
             }}
           />
-          <button className="btn primary sm" disabled={!session || !code.trim()} onClick={() => void execute()}>
+          <button className="btn primary sm" disabled={sending || session?.status !== "active" || !code.trim()} onClick={() => void execute()}>
             اجرا
           </button>
         </div>

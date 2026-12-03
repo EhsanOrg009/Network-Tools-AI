@@ -40,8 +40,14 @@ def key_id(settings) -> str:
     return hashlib.sha256(server_root(settings)).hexdigest()[:16]
 
 
+def agent_credential(settings, agent_id: str) -> tuple[str, str]:
+    root = server_root(settings)
+    key = hmac.new(root, f"netagent.admin-task.v2:{agent_id}".encode(), hashlib.sha256).hexdigest()
+    return key, hashlib.sha256(root).hexdigest()[:16]
+
+
 def agent_key(settings, agent_id: str) -> str:
-    return hmac.new(server_root(settings), f"netagent.admin-task.v2:{agent_id}".encode(), hashlib.sha256).hexdigest()
+    return agent_credential(settings, agent_id)[0]
 
 
 def initialize(db, settings):

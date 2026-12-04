@@ -97,8 +97,8 @@ function pageMeta(pathname: string) {
 
 function AppBar({ onMenu, menuOpen, onNavigate }: { onMenu: () => void; menuOpen: boolean; onNavigate: () => void }) {
   const { theme, toggle } = useTheme();
-  const feed = useLiveFeed(20000, async () => {
-    await api.get("/api/dashboard/v1/healthz");
+  const feed = useLiveFeed(60000, async (signal) => {
+    await api.get("/api/dashboard/v1/healthz", { signal });
     return true;
   });
   const location = useLocation();

@@ -144,7 +144,10 @@ def get(db: Database, agent_id: str, job_id: str) -> dict | None:
 
 def list_jobs(db: Database, agent_id: str, limit: int, offset: int) -> tuple[list[dict], bool]:
     with db.read_connection() as sql:
-        rows = sql.execute(f"""SELECT {PUBLIC_FIELDS} FROM endpoint_analyses WHERE agent_id=?
+        rows = sql.execute(f"""SELECT {PUBLIC_FIELDS},
+            CASE WHEN json_valid(report) THEN substr(json_extract(report, '$.summary'), 1, 240) END AS summary,
+            CASE WHEN json_valid(report) THEN json_extract(report, '$.findings[0].title') END AS first_finding
+            FROM endpoint_analyses WHERE agent_id=?
             ORDER BY created_at DESC,id LIMIT ? OFFSET ?""", (agent_id, limit + 1, offset)).fetchall()
     return [dict(row) for row in rows[:limit]], len(rows) > limit
 

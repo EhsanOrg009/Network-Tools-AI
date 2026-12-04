@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 
 import pytest
 
@@ -59,6 +60,15 @@ def test_traffic_ingest_and_rate_computation(enrolled):
     assert any(rt is not None and rt > 0 for rt in rates)
     assert body["latest"]["connections"][0]["remote"] == "5.6.7.8:443"
     assert body["latest"]["active_connections"] == 1
+
+    compact = client.get(f"/api/admin/v1/agents/{agent_id}/traffic?hours=1&include_sample_connections=false",
+                         headers={"Authorization": f"Bearer {ADMIN_TOKEN}"}).json()
+    assert compact["latest"] == body["latest"]
+    assert compact["samples"] == [{key: value for key, value in row.items() if key != "connections"} for row in samples]
+    for row in compact["samples"]:
+        timestamp = datetime.fromisoformat(row["ts"])
+        assert timestamp.utcoffset().total_seconds() == 0
+        assert abs(timestamp.timestamp() - row["epoch"]) <= 0.001
 
 
 def test_traffic_counter_reset_yields_no_bogus_rate(enrolled):

@@ -51,6 +51,27 @@ def _agent(request: Request, agent_id: str):
     return db
 
 
+def _worker_unavailable(request: Request, *, confirm: bool = False) -> str | None:
+    state = request.app.state
+    if state.ai_worker is None:
+        return "کارگر تحلیل هوش مصنوعی فعال نیست."
+    last_status = getattr(state.llm, "last_connection_status", None)
+    if last_status is None:
+        return None
+    status = last_status()
+    if status["detail"] in {"unchecked", "stale"}:
+        if not confirm:
+            return None
+        # The worker normally probes the provider. A manual start can confirm
+        # availability when there has been no recent probe.
+        status = state.llm.connection_status()
+    if status["ok"]:
+        return None
+    if status["detail"] == "model_not_found":
+        return "مدل پیکربندی‌شده در سرویس هوش مصنوعی پیدا نشد."
+    return "سرویس مدل هوش مصنوعی در دسترس نیست."
+
+
 @router.get(
     "/{agent_id}/anomalies",
     summary="ناهنجاری‌های عامل",
@@ -77,7 +98,8 @@ def list_analyses(request: Request, agent_id: AgentID, limit: Limit = 15, offset
     db = _agent(request, agent_id)
     rows, has_more = endpoint_analysis.list_jobs(db, agent_id, limit, offset)
     return {"items": rows, "has_more": has_more, "mode": db.intel.mode(),
-            "worker_enabled": request.app.state.ai_worker is not None}
+            "worker_enabled": request.app.state.ai_worker is not None,
+            "worker_unavailable_reason": _worker_unavailable(request)}
 
 
 @router.post(
@@ -97,11 +119,12 @@ def list_analyses(request: Request, agent_id: AgentID, limit: Limit = 15, offset
 )
 def create_analysis(request: Request, agent_id: AgentID, body: AnalysisRequest, actor: Actor):
     db = _agent(request, agent_id)
-    if request.app.state.ai_worker is None:
-        raise HTTPException(503, "کارگر تحلیل هوش مصنوعی فعال نیست")
     now = time.time()
     if body.end_epoch is not None and body.end_epoch > now:
         raise HTTPException(422, "پایان بازه نباید در آینده باشد")
+    unavailable = _worker_unavailable(request, confirm=True)
+    if unavailable:
+        raise HTTPException(503, unavailable)
     try:
         job_id = endpoint_analysis.admit_manual(
             db, request.app.state.settings, agent_id, actor, str(body.request_key),

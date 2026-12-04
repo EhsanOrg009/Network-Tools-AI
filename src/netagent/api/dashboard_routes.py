@@ -11,7 +11,7 @@ endpoint returns in one round-trip.
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Path as ApiPath, Query, Request
 from fastapi.responses import JSONResponse
@@ -274,6 +274,7 @@ def agent_performance(
     hours: int = Query(24, ge=1, le=720, description="بازهٔ تاریخچه بر حسب ساعت؛ ۱ تا ۱۶۸ یا ۷۲۰ ساعت."),
     points: int = Query(240, ge=2, le=1000, description="حداکثر نقاط هر تاریخچه؛ آخرین مشاهده در هر بازهٔ زمانی."),
     include_history: bool = Query(True, description="برای تازه‌سازی فقط مقادیر جاری، false بفرستید."),
+    scope: Literal["all", "traffic"] = Query("all", description="نمای ترافیک فقط شمارنده‌ها و تاریخچهٔ رابط شبکه را بازمی‌گرداند."),
     interface_resource: str | None = Query(None, min_length=1, max_length=256, description="شناسهٔ رابط همین عامل برای نمودار؛ پیش‌فرض اولین رابط موجود."),
     disk_resource: str | None = Query(None, min_length=1, max_length=256, description="شناسهٔ دیسک همین عامل برای نمودار؛ پیش‌فرض اولین دیسک موجود."),
     authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>."),
@@ -284,10 +285,13 @@ def agent_performance(
     from netagent.services.metric_store import SqliteMetricStore
     from netagent.services.telemetry import build_agent_telemetry_bundle
     store = getattr(request.app.state, "metric_store", None) or SqliteMetricStore(db)
+    if scope == "traffic" and disk_resource is not None:
+        raise HTTPException(status_code=422, detail="نمای ترافیک شامل متریک دیسک نیست.")
     try:
         result = build_agent_telemetry_bundle(db, store, settings, agent_id, hours=hours, points=points,
                                              include_history=include_history,
-                                             interface_resource=interface_resource, disk_resource=disk_resource)
+                                             interface_resource=interface_resource, disk_resource=disk_resource,
+                                             traffic_only=scope == "traffic")
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if result is None:

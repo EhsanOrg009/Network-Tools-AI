@@ -100,6 +100,31 @@ it("opens from Agent Detail and presents real units, resources, service states a
   expect(get).toHaveBeenCalledWith("/api/dashboard/v1/agents/agt_test/performance?hours=1&points=240", { signal: expect.any(AbortSignal) });
 });
 
+it("loads telemetry on demand and reuses fresh Performance and Traffic reads on tab return", async () => {
+  get.mockImplementation(async path => {
+    if (path.includes("/performance?")) return bundle(path);
+    if (path.includes("/traffic?")) return { samples: [], latest: null };
+    return { agent };
+  });
+  render(<MemoryRouter initialEntries={["/dashboard/agents/agt_test"]} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+    <Routes><Route path="/dashboard/agents/:agentId" element={<AgentDetail />} /></Routes></MemoryRouter>);
+  await screen.findByRole("heading", { name: "test-endpoint" });
+  expect(get.mock.calls.map(([path]) => path)).toEqual(["/api/admin/v1/agents/agt_test?inventory=true&inventory_history=false"]);
+  const open = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  open("عملکرد");
+  await screen.findByRole("img", { name: "تاریخچهٔ مصرف پردازنده" });
+  open("ترافیک");
+  await screen.findByText("نمونه‌ای ثبت نشده");
+  await screen.findByRole("img", { name: "تاریخچهٔ پهنای باند رابط" });
+  open("سیستم");
+  open("ترافیک");
+  await screen.findByRole("img", { name: "تاریخچهٔ پهنای باند رابط" });
+  open("عملکرد");
+  await screen.findByRole("img", { name: "تاریخچهٔ مصرف پردازنده" });
+  expect(get.mock.calls.filter(([path]) => path.includes("/performance?"))).toHaveLength(2);
+  expect(get.mock.calls.filter(([path]) => path.includes("/traffic?"))).toHaveLength(1);
+});
+
 it("requests bounded ranges and selects histories by stable interface and disk identities", async () => {
   view();
   await screen.findByRole("img", { name: "نرخ دریافت و ارسال رابط" });

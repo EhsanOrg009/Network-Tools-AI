@@ -327,7 +327,12 @@ def test_real_background_worker_and_actions_api(settings, monkeypatch):
                 break
             time.sleep(0.05)
         assert detail["status"] == "COMPLETED", detail
-        assert client.get(route, headers=admin_headers()).json()["mode"] == "disabled"
+        history = client.get(route, headers=admin_headers()).json()
+        assert history["mode"] == "disabled" and history["worker_enabled"]
+        assert history["items"][0]["summary"] == detail["report"]["summary"]
+        assert history["items"][0]["first_finding"] == detail["report"]["findings"][0]["title"]
+        assert "report" not in history["items"][0] and "evidence" not in history["items"][0]
+        assert client.get(f"/api/admin/v1/agents/{other}/analyses", headers=admin_headers()).json()["items"] == []
         actions = "/api/admin/v1/ai-actions"
         response = client.get(actions + "?kind=endpoint_recommendation&status=OBSERVED&limit=1", headers=admin_headers()).json()
         assert not response["has_more"]
@@ -351,6 +356,29 @@ def test_real_background_worker_and_actions_api(settings, monkeypatch):
         assert rejected.status_code == 200 and rejected.json()["status"] == "REJECTED"
         assert len(client.get(actions + "?offset=1&limit=1", headers=admin_headers()).json()["items"]) == 1
         assert fake.calls == 2
+
+
+def test_manual_analysis_reports_worker_and_model_availability(full_client, db, monkeypatch):
+    agent = register_test_agent(db, "worker-status")
+    route = f"/api/admin/v1/agents/{agent}/analyses"
+    body = {"hours": 24, "request_key": str(uuid4())}
+    assert full_client.get(route).status_code == 401
+    disabled = full_client.get(route, headers=admin_headers()).json()
+    assert disabled["worker_enabled"] is False and disabled["worker_unavailable_reason"]
+    assert full_client.post(route, headers=admin_headers(), json=body).status_code == 503
+
+    cached = {"ok": False, "detail": "model_not_found"}
+    probe = SimpleNamespace(last_connection_status=lambda: cached,
+                            connection_status=lambda: pytest.fail("a cached observation requires no provider call"))
+    monkeypatch.setattr(full_client.app.state, "ai_worker", object())
+    monkeypatch.setattr(full_client.app.state, "llm", probe)
+    unavailable = full_client.get(route, headers=admin_headers()).json()
+    assert unavailable["worker_enabled"] is True and "پیدا نشد" in unavailable["worker_unavailable_reason"]
+    assert full_client.post(route, headers=admin_headers(), json=body).status_code == 503
+    assert endpoint_analysis.list_jobs(db, agent, 15, 0)[0] == []
+
+    cached.update(ok=True, detail="ready")
+    assert full_client.post(route, headers=admin_headers(), json=body).status_code == 202
 
 
 def test_heartbeat_gap_timeline_is_owned_and_range_filtered(full_client, db):

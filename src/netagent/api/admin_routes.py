@@ -1346,7 +1346,7 @@ def get_agent(
         "سری زمانی + آخرین وضعیت.",
         {
             "samples": [
-                {"ts": "2026-11-01T10:00:00+00:00", "interface": "eth0",
+                {"ts": "2026-11-01T10:00:00+00:00", "epoch": 1793527200.0, "interface": "eth0",
                  "rx_rate": 12400.5, "tx_rate": 3100.2, "rx_bytes": 1823456789,
                  "tx_bytes": 234567890, "active_connections": 31},
             ],
@@ -1362,6 +1362,7 @@ def get_agent_traffic(
     request: Request,
     agent_id: str = Path(description="شناسه‌ی عامل.", examples=["agt_9f2c41ba07c3"]),
     hours: float = Query(24, ge=0.25, le=168, description="بازه‌ی زمانی به ساعت."),
+    include_sample_connections: bool = Query(True, description="جزئیات اتصال در نمونه‌های تاریخچه. آخرین snapshot همیشه برگردانده می‌شود."),
     authorization: str | None = Header(
         default=None,
         description=(
@@ -1383,7 +1384,7 @@ def get_agent_traffic(
     agent = db.get_agent(agent_id)
     if agent is None:
         raise HTTPException(status_code=404, detail="agent not found")
-    samples = db.list_traffic_samples(agent_id, hours=hours)
+    samples = db.list_traffic_samples(agent_id, hours=hours, include_connections=include_sample_connections)
     latest = db.latest_traffic_sample(agent_id)
     return {"samples": samples, "latest": latest, "hours": hours}
 

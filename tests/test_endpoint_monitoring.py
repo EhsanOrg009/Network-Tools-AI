@@ -109,6 +109,17 @@ def test_complete_collection_outbox_authenticated_ingestion_and_performance_quer
         assert bundle["services"][0]["state"] == "RUNNING" and bundle["services"][0]["configured"]
         assert bundle["cpu"]["history"][0]["utilization"] is None
         assert bundle["cpu"]["history"][-1]["utilization"] == 70
+        traffic = full_client.get(f"/api/dashboard/v1/agents/{agent_id}/performance",
+            params={"scope": "traffic", "hours": 1, "points": 12, "interface_resource": "if:eth1"},
+            headers=admin_headers())
+        assert traffic.status_code == 200
+        network = traffic.json()
+        assert set(network) == {"agent_id", "agent_status", "hours", "points", "generated_at", "interfaces",
+                                "interface_history", "interface_history_resource", "history_truncated"}
+        assert 1 <= len(network["interface_history"]) <= 12
+        assert network["interface_history_resource"] == "if:eth1"
+        assert network["interface_history"][-1]["rx_bytes_per_sec_peak"] == pytest.approx(500/15)
+        assert network["interfaces"] == bundle["interfaces"]
         assert db._conn.execute("PRAGMA foreign_key_check").fetchall() == []
     finally:
         agent.spool.close()

@@ -98,6 +98,16 @@ function inventoryFor(row: InterfaceMetrics, inventory: NetworkInterface[]) {
     inventory.find((i) => i.name === row.name);
 }
 
+export function InterfaceCounters({ iface }: { iface: InterfaceMetrics }) {
+  return <div className="table-wrap"><table className="data" aria-label="شمارنده‌های تجمعی رابط انتخابی">
+    <thead><tr><th>جهت</th><th>حجم تجمعی</th><th>بسته‌ها</th><th>خطاها</th><th>بسته‌های حذف‌شده</th></tr></thead>
+    <tbody>{["rx", "tx"].map(direction => <tr key={direction}><th scope="row">{direction === "rx" ? "دریافت" : "ارسال"}</th>
+      {["bytes", "packets", "errors_total", "dropped_total"].map(field =>
+        <td key={field}><Counter metric={iface.metrics[net + direction + "_" + field]} capacity={field === "bytes"} /></td>)}
+    </tr>)}</tbody>
+  </table></div>;
+}
+
 export function Interfaces({ data, history, error, selected, onSelect, inventory }: HistoryProps & { inventory: NetworkInterface[] }) {
   const iface = data.interfaces.find((r) => r.resource_id != null && r.resource_id === (selected || data.interface_history_resource));
   return <Card title="رابط‌های شبکه" extra={<CollectionBadge state={data.collector_statuses.network?.status} />}>
@@ -125,12 +135,7 @@ export function Interfaces({ data, history, error, selected, onSelect, inventory
             ["نرخ ارسال", <Measure metric={iface.metrics[net + "tx_bytes"]} value={iface.tx_rate_bps ?? null} format={trafficRate} />],
             ["استفاده از ظرفیت پیوند", <bdi>{percent(iface.bandwidth_utilization_percent)}</bdi>],
           ]} />
-          <div className="table-wrap"><table className="data" aria-label="شمارنده‌های تجمعی رابط انتخابی">
-            <thead><tr><th>جهت</th><th>حجم تجمعی</th><th>بسته‌ها</th><th>خطاها</th><th>بسته‌های حذف‌شده</th></tr></thead>
-            <tbody>{["rx", "tx"].map((direction) => <tr key={direction}><th scope="row">{direction === "rx" ? "دریافت" : "ارسال"}</th>
-              {["bytes", "packets", "errors_total", "dropped_total"].map((field) =>
-                <td key={field}><Counter metric={iface.metrics[net + direction + "_" + field]} capacity={field === "bytes"} /></td>)}</tr>)}</tbody>
-          </table></div>
+          <InterfaceCounters iface={iface} />
         </>}
         <HistoryChart label="نرخ دریافت و ارسال رابط" history={history} samples={history?.interface_history} error={error} format={byteRate}
           series={[{ key: "rx_bytes_per_sec", label: "دریافت", color: CHART_COLORS.accent, interval: iface?.metrics[net + "rx_bytes"]?.interval_seconds },

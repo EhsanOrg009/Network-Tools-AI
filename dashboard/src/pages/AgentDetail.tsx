@@ -4,20 +4,25 @@
  * All sections label the data SOURCE (agent-declared vs core-derived).
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import type { AgentSummary, InventoryData, TaskRow, AuditRow } from "../lib/types";
 import { faNum, fmtAgo, fmtDateTime, fmtSeconds } from "../lib/format";
 import { Card, EmptyState, ErrorState, SkeletonRows, StatusPill, TechChip, ConfirmDialog } from "../components/ui";
-import { IconAgents, IconHeartbeat } from "../components/icons";
+import { IconAgents, IconBrain, IconHeartbeat } from "../components/icons";
 import { useToast } from "../components/toast";
-import RemoteConsole from "../components/RemoteConsole";
-import TrafficMonitor from "../components/TrafficMonitor";
-import EndpointAnalysis from "../components/EndpointAnalysis";
-import ScreenCapture from "../components/ScreenCapture";
-import EndpointPerformance from "../components/EndpointPerformance";
+import type { TrafficBundle } from "../components/TrafficMonitor";
+import { endpointReportRoute } from "../lib/endpointIntelligence";
+import type { AgentPerformanceBundle, AgentTrafficHistory } from "../lib/monitoring";
+import { RecentReads } from "../lib/recentReads";
 import { usePolling } from "../lib/polling";
+
+const RemoteConsole = lazy(() => import("../components/RemoteConsole"));
+const TrafficMonitor = lazy(() => import("../components/TrafficMonitor"));
+const EndpointAnalysis = lazy(() => import("../components/EndpointAnalysis"));
+const ScreenCapture = lazy(() => import("../components/ScreenCapture"));
+const EndpointPerformance = lazy(() => import("../components/EndpointPerformance"));
 
 const TASK_TYPE_FA: Record<string, string> = {
   inventory_collection: "فهرست‌برداری سیستم و شبکه",
@@ -41,21 +46,39 @@ export default function AgentDetailPage() {
   const { agentId = "" } = useParams();
   // A different endpoint must never inherit a pending decision, target or
   // console from the previous endpoint's workspace.
-  const [query] = useSearchParams();
-  const analysis = query.get("analysis");
-  const openAnalysis = query.get("tab") === "analysis";
-  return <AgentWorkspace key={JSON.stringify([agentId, openAnalysis, analysis])} agentId={agentId}
-    openAnalysis={openAnalysis} initialAnalysis={analysis} />;
+  return <AgentWorkspace key={agentId} agentId={agentId} />;
 }
 
-function AgentWorkspace({ agentId, openAnalysis, initialAnalysis }: {
-  agentId: string; openAnalysis: boolean; initialAnalysis: string | null;
-}) {
+type AgentTab = "system" | "performance" | "network" | "activity" | "diagnostics" | "console" | "traffic" | "manage" | "analysis";
+
+function AgentWorkspace({ agentId }: { agentId: string }) {
+  const [reads] = useState(() => ({
+    performance: new RecentReads<AgentPerformanceBundle>(),
+    traffic: new RecentReads<AgentTrafficHistory>(),
+    reports: new RecentReads<TrafficBundle>(),
+  }));
   const [bundle, setBundle] = useState<AgentBundle | null>(null);
   const [tasks, setTasks] = useState<TaskRow[] | null>(null);
   const [audit, setAudit] = useState<AuditRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<"system" | "performance" | "network" | "activity" | "diagnostics" | "console" | "traffic" | "manage" | "analysis">(openAnalysis ? "analysis" : "system");
+  const [query, setQuery] = useSearchParams();
+  const [regularTab, setRegularTab] = useState<Exclude<AgentTab, "analysis">>("system");
+  const tab = query.get("tab") === "analysis" ? "analysis" : regularTab;
+  function selectTab(next: AgentTab) {
+    if (next === tab) return;
+    const params = new URLSearchParams(query);
+    if (next === "analysis") {
+      params.set("tab", "analysis");
+      setQuery(params);
+    } else {
+      setRegularTab(next);
+      if (tab === "analysis") {
+        params.delete("tab");
+        params.delete("analysis");
+        setQuery(params);
+      }
+    }
+  }
   const [refreshKey, setRefresh] = useState(0);
   const [revokeOpen, setRevokeOpen] = useState(false);
   const [busyTask, setBusyTask] = useState<string | null>(null);
@@ -169,6 +192,9 @@ function AgentWorkspace({ agentId, openAnalysis, initialAnalysis }: {
             <div style={{ fontWeight: 700 }}>{fmtAgo(a.last_heartbeat_at)}</div>
             <div className="muted small">هر {fmtSeconds(a.heartbeat_interval_seconds)}</div>
           </div>
+          <Link className="btn primary" to={endpointReportRoute(agentId)} title="تحلیل سلامت این عامل">
+            <IconBrain size={16} /><bdi>Analyze Endpoint</bdi>
+          </Link>
           <Link className="btn sm" to="/dashboard/agents">← فهرست</Link>
         </div>
       </div>
@@ -179,7 +205,7 @@ function AgentWorkspace({ agentId, openAnalysis, initialAnalysis }: {
           ["system", "سیستم"], ["performance", "عملکرد"], ["analysis", "تحلیل سلامت"], ["network", "شبکه"], ["activity", "فعالیت‌ها"],
           ["diagnostics", "عیب‌یابی"], ["traffic", "ترافیک"], ["console", "کنسول پایتون"], ["manage", "مدیریت"],
         ] as const).map(([k, label]) => (
-          <button key={k} className={`tab${tab === k ? " active" : ""}`} aria-pressed={tab === k} onClick={() => setTab(k)}>
+          <button key={k} className={`tab${tab === k ? " active" : ""}`} aria-pressed={tab === k} onClick={() => selectTab(k)}>
             {label}
           </button>
         ))}
@@ -188,7 +214,9 @@ function AgentWorkspace({ agentId, openAnalysis, initialAnalysis }: {
       {showTasks && historyError && <p role="alert">{historyError}</p>}
       {tab === "performance" && <>
         {error && <p role="alert">تازه‌سازی اطلاعات عامل ناموفق بود. {error}</p>}
-        <EndpointPerformance agent={a} inventory={ifaces} />
+        <Suspense fallback={<SkeletonRows rows={4} />}>
+          <EndpointPerformance agent={a} inventory={ifaces} reads={reads.performance} />
+        </Suspense>
       </>}
 
       {tab === "system" && (
@@ -350,11 +378,18 @@ function AgentWorkspace({ agentId, openAnalysis, initialAnalysis }: {
         </div>
       )}
 
-      {tab === "traffic" && <TrafficMonitor agentId={agentId} />}
-      {tab === "analysis" && <EndpointAnalysis agentId={agentId} status={a.status} initialAnalysis={initialAnalysis} />}
+      {tab === "traffic" && <Suspense fallback={<SkeletonRows rows={4} />}>
+        <TrafficMonitor agentId={agentId} reportInterval={a.heartbeat_interval_seconds ?? undefined}
+          reports={reads.reports} telemetry={reads.traffic} />
+      </Suspense>}
+      {tab === "analysis" && <Suspense fallback={<SkeletonRows rows={4} />}>
+        <EndpointAnalysis agentId={agentId} status={a.status} analysisId={query.get("analysis")} />
+      </Suspense>}
 
       {tab === "console" && (
-        <RemoteConsole agentId={a.id} agentLabel={a.hostname ?? ""} />
+        <Suspense fallback={<SkeletonRows rows={4} />}>
+          <RemoteConsole agentId={a.id} agentLabel={a.hostname ?? ""} />
+        </Suspense>
       )}
 
       {tab === "manage" && (
@@ -384,7 +419,7 @@ function AgentWorkspace({ agentId, openAnalysis, initialAnalysis }: {
               </button>
             </Card>
           </div>
-          <ScreenCapture agentId={agentId} />
+          <Suspense fallback={<SkeletonRows rows={4} />}><ScreenCapture agentId={agentId} /></Suspense>
         </div>
       )}
 

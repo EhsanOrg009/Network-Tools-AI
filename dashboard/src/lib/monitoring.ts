@@ -1,4 +1,6 @@
 /** Native endpoint monitoring API. NULL is an unavailable measurement. */
+import { observationMillis, utcMillis } from "./timestamps";
+
 export interface MetricValue {
   key: string;
   value_numeric: number | null;
@@ -67,14 +69,22 @@ export interface InterfaceMetrics extends MonitoringResource {
 }
 
 export type HistoryPoint = { ts: string; ts_epoch: number; [field: string]: string | number | null };
+export type TrendPoint = { timeMs: number; [field: string]: number | null };
 
-export interface AgentPerformanceBundle {
+export interface AgentTrafficHistory {
   agent_id: string;
   agent_status: string;
-  freshness: string;
   hours: number;
   points: number;
   generated_at: string;
+  history_truncated?: boolean;
+  interfaces: InterfaceMetrics[];
+  interface_history: HistoryPoint[];
+  interface_history_resource: string | null;
+}
+
+export interface AgentPerformanceBundle extends AgentTrafficHistory {
+  freshness: string;
   last_collected_at: string | null;
   last_successful_collection_at: string | null;
   collector_statuses: Record<string, MetricValue>;
@@ -89,12 +99,8 @@ export interface AgentPerformanceBundle {
   disks: DiskMetrics[];
   filesystem_history?: HistoryPoint[];
   filesystem_history_name?: string | null;
-  history_truncated?: boolean;
   disk_history: HistoryPoint[];
   disk_history_resource: string | null;
-  interfaces: InterfaceMetrics[];
-  interface_history: HistoryPoint[];
-  interface_history_resource: string | null;
   configured_services: string[];
   services: (MonitoringResource & { state: string | null; enabled: string | null; configured: boolean })[];
   sensors: (MonitoringResource & { temperature_celsius: number | null })[];
@@ -144,27 +150,26 @@ export function exactCounter(metric?: Pick<MetricValue, "metadata" | "raw_status
   return Number.isSafeInteger(metric.value_numeric) ? quantity(metric.value_numeric) : missing;
 }
 
-/** API observations carry a UTC offset. Never interpret a zone-less timestamp in local time. */
-export function utcMillis(value: unknown): number | null {
-  if (typeof value !== "string" || !/(?:Z|[+-]\d\d:\d\d)$/i.test(value)) return null;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? ms : null;
-}
-
 export function chartRows(points: HistoryPoint[], fields: string[], start: number, end: number) {
-  const observations = new Map<number, { date: string; [field: string]: string | number | null }>();
+  const observations = new Map<number, TrendPoint>();
+  let invalidTimestamps = 0;
   for (const point of points) {
-    const ms = utcMillis(point?.ts);
-    if (ms == null || !finite(point.ts_epoch) || Math.abs(ms - point.ts_epoch * 1000) > 1 || ms < start || ms > end) continue;
-    const row: { date: string; [field: string]: string | number | null } = { date: point.ts };
+    const ms = observationMillis(point?.ts, point?.ts_epoch);
+    if (ms == null) {
+      invalidTimestamps++;
+      continue;
+    }
+    if (ms < start || ms > end) continue;
+    const row: TrendPoint = { timeMs: ms };
     for (const field of fields) {
       const value = point[field];
-      const isPercent = ["utilization", "idle", "iowait", "memory_used_percent", "swap_used_percent"].includes(field);
+      const isPercent = ["utilization", "idle", "iowait", "memory_used_percent", "swap_used_percent", "used_percent"]
+        .includes(field.replace(/_peak$/, ""));
       row[field] = finite(value) && value >= 0 && (!isPercent || value <= 100) ? value : null;
     }
     observations.set(ms, row);
   }
-  return [...observations.entries()].sort(([a], [b]) => a - b).map(([, row]) => row);
+  return { data: [...observations.values()].sort((a, b) => a.timeMs - b.timeMs), invalidTimestamps };
 }
 
 export function measurementStatus(metric?: MetricValue) {
@@ -195,19 +200,24 @@ function strings(value: unknown): value is string[] {
 }
 
 /** Validate the response envelope before rendering resource collections. Each numeric reading is checked separately. */
-export function validPerformance(value: unknown, agentId: string, hours: number, points: number): value is AgentPerformanceBundle {
+export function validTrafficHistory(value: unknown, agentId: string, hours: number, points: number): value is AgentTrafficHistory {
   return object(value) && value.agent_id === agentId && value.hours === hours && value.points === points &&
-    typeof value.agent_status === "string" && typeof value.freshness === "string" && utcMillis(value.generated_at) != null &&
+    typeof value.agent_status === "string" && utcMillis(value.generated_at) != null &&
+    (value.interface_history_resource == null || typeof value.interface_history_resource === "string") &&
+    (value.history_truncated === undefined || typeof value.history_truncated === "boolean") &&
+    resources(value.interfaces, true) && Array.isArray(value.interfaces) && value.interfaces.every((row) =>
+      strings(row.ipv4) && strings(row.ipv6) && (row.mac == null || typeof row.mac === "string") &&
+      (row.classification == null || typeof row.classification === "string")) && Array.isArray(value.interface_history);
+}
+
+export function validPerformance(value: unknown, agentId: string, hours: number, points: number): value is AgentPerformanceBundle {
+  return object(value) && validTrafficHistory(value, agentId, hours, points) && typeof value.freshness === "string" &&
     metricMap(value.summary_metrics) && metricMap(value.collector_statuses) &&
     object(value.cpu) && resources(value.cpu.cores) && Array.isArray(value.cpu.history) &&
     object(value.memory) && Array.isArray(value.memory.history) &&
     resources(value.filesystems) && resources(value.disks) && resources(value.services) && resources(value.sensors) &&
-    resources(value.interfaces, true) && Array.isArray(value.interfaces) && value.interfaces.every((row) =>
-      strings(row.ipv4) && strings(row.ipv6) && (row.mac == null || typeof row.mac === "string") &&
-      (row.classification == null || typeof row.classification === "string")) &&
     strings(value.configured_services) &&
     (value.filesystem_history === undefined || Array.isArray(value.filesystem_history)) &&
     (value.filesystem_history_name == null || typeof value.filesystem_history_name === "string") &&
-    (value.history_truncated === undefined || typeof value.history_truncated === "boolean") &&
-    Array.isArray(value.disk_history) && Array.isArray(value.interface_history);
+    Array.isArray(value.disk_history);
 }

@@ -80,10 +80,11 @@ export interface AnalysisDetail extends AnalysisRow {
 }
 
 export interface AnalysisPage {
-  items: AnalysisRow[];
+  items: (AnalysisRow & { summary?: string | null; first_finding?: string | null })[];
   has_more: boolean;
   mode: Mode;
   worker_enabled: boolean;
+  worker_unavailable_reason?: string | null;
 }
 
 export const endpointPath = (id: string) => `/api/admin/v1/agents/${encodeURIComponent(id)}`;

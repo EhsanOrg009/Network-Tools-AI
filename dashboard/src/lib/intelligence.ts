@@ -1,7 +1,8 @@
 import { useCallback, useState } from "react";
 import { api } from "./api";
-import { fmtDateTime } from "./format";
+import { fmtTimestamp } from "./format";
 import { usePolling } from "./polling";
+import { unixSecondsMillis } from "./timestamps";
 import type { Anomaly } from "./endpointIntelligence";
 
 export const base = "/api/admin/v1/intelligence";
@@ -70,7 +71,10 @@ const words: Record<string, string> = {
   unknown: "نامشخص", low: "کم", medium: "متوسط", high: "زیاد",
 };
 export const label = (key: string | null | undefined) => key ? words[key] ?? key : "—";
-export const stamp = (epoch: number | null | undefined) => epoch == null ? "—" : fmtDateTime(new Date(epoch * 1000).toISOString());
+export function stamp(epoch: number | null | undefined) {
+  const millis = unixSecondsMillis(epoch);
+  return millis == null ? "—" : fmtTimestamp(millis);
+}
 export const failure = (err: unknown) => err instanceof Error ? err.message : "دریافت اطلاعات ناموفق بود";
 
 export function useIntelRead<T>(path: string | null, refresh: number, live = true) {

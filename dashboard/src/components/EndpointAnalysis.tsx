@@ -1,8 +1,8 @@
-import { useCallback, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
 import { api, ApiError } from "../lib/api";
 import {
-  activeAnalysis, endpointLabel, endpointPath, type AnalysisDetail, type AnalysisPage, type Anomaly,
+  activeAnalysis, endpointLabel, endpointPath, endpointReportRoute, type AnalysisDetail, type AnalysisPage, type Anomaly,
 } from "../lib/endpointIntelligence";
 import { faNum } from "../lib/format";
 import { label, requestKey, route, stamp } from "../lib/intelligence";
@@ -12,6 +12,7 @@ import "../styles/performance.css";
 
 const windows = { "1": "یک ساعت اخیر", "24": "۲۴ ساعت اخیر", "168": "۷ روز اخیر", "720": "۳۰ روز اخیر", custom: "بازهٔ سفارشی" };
 const pageSize = 15;
+const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 function failure(error: unknown) {
   return error instanceof ApiError ? error.detail : error instanceof Error ? error.message : "دریافت اطلاعات ناموفق بود";
@@ -86,38 +87,49 @@ function AnalysisReport({ row }: { row: AnalysisDetail }) {
   </Card>;
 }
 
-export default function EndpointAnalysis({ agentId, status, initialAnalysis }: {
-  agentId: string; status: string; initialAnalysis?: string | null;
+export default function EndpointAnalysis({ agentId, status, analysisId }: {
+  agentId: string; status: string; analysisId: string | null;
 }) {
   const base = endpointPath(agentId);
+  const navigate = useNavigate();
   const [period, setPeriod] = useState<keyof typeof windows>("24");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [page, setPage] = useState(0);
   const [list, setList] = useState<{ page: number; response: AnalysisPage }>();
   const [listError, setListError] = useState("");
-  const [detail, setDetail] = useState<AnalysisDetail>();
-  const [detailError, setDetailError] = useState("");
+  const [detail, setDetail] = useState<{ id: string; row?: AnalysisDetail; error?: string; retryAt?: number }>();
   const [anomalies, setAnomalies] = useState<Anomaly[]>();
   const [anomalyPage, setAnomalyPage] = useState(0);
   const [moreAnomalies, setMoreAnomalies] = useState(false);
   const [anomalyError, setAnomalyError] = useState("");
-  const [selected, setSelected] = useState(initialAnalysis ?? "");
+  const [submitted, setSubmitted] = useState("");
   const [submitError, setSubmitError] = useState("");
   const [refresh, bump] = useState(0);
+  const [historyRefresh, bumpHistory] = useState(0);
   const [busy, setBusy] = useState(false);
-  const lock = useRef(false);
+  const dispatch = useRef<AbortController>();
   const pending = useRef<{ key: string; window: string }>();
-  const selectedDetail = detail?.id === selected ? detail : undefined;
+  const trackedJob = useRef("");
+  const selected = detail && detail.id === analysisId ? detail : undefined;
+  const selectedDetail = selected?.row;
+  const detailError = selected?.error;
+  const waitForRetry = selected?.retryAt === refresh;
+  const done = !!selectedDetail && !activeAnalysis(selectedDetail);
   const response = list?.page === page ? list.response : undefined;
+  const unavailable = response?.worker_unavailable_reason ??
+    (response?.worker_enabled === false ? "کارگر تحلیل هوش مصنوعی فعال نیست." : null);
+  useEffect(() => () => dispatch.current?.abort(), []);
 
   const load = useCallback(async (signal: AbortSignal) => {
     try {
       const value = await api.get<AnalysisPage>(`${base}/analyses?limit=${pageSize}&offset=${page * pageSize}`, { signal });
-      if (!Array.isArray(value?.items)) throw new Error("پاسخ تاریخچهٔ تحلیل معتبر نیست.");
+      if (!Array.isArray(value?.items) || value.items.some(row => row?.agent_id !== agentId || typeof row.id !== "string")) {
+        throw new Error("پاسخ تاریخچهٔ تحلیل با عامل سازگار نیست.");
+      }
       if (!signal.aborted) { setList({ page, response: value }); setListError(""); }
     } catch (error) { if (!signal.aborted) setListError(failure(error)); }
-  }, [base, page]);
+  }, [agentId, base, page]);
   const loadAnomalies = useCallback(async (signal: AbortSignal) => {
     try {
       const value = await api.get<{ items: Anomaly[]; has_more: boolean }>(
@@ -127,50 +139,73 @@ export default function EndpointAnalysis({ agentId, status, initialAnalysis }: {
     } catch (error) { if (!signal.aborted) setAnomalyError(failure(error)); }
   }, [base, anomalyPage]);
   const loadDetail = useCallback(async (signal: AbortSignal) => {
-    if (!selected) return;
+    if (!analysisId || done || waitForRetry) return;
     try {
-      const value = await api.get<AnalysisDetail>(`${base}/analyses/${encodeURIComponent(selected)}`, { signal });
-      if (value?.id !== selected || value.agent_id !== agentId ||
+      const value = await api.get<AnalysisDetail>(`${base}/analyses/${encodeURIComponent(analysisId)}`, { signal });
+      if (value?.id !== analysisId || value.agent_id !== agentId ||
           (value.report && ![value.report.findings, value.report.correlations, value.report.recommendations].every(Array.isArray)) ||
-          (value.evidence && (!Array.isArray(value.evidence.evidence) || !Array.isArray(value.evidence.quality?.absent_metrics)))) {
+          (value.evidence && ![value.evidence.evidence, value.evidence.limitations, value.evidence.quality?.absent_metrics].every(Array.isArray))) {
         throw new Error("گزارش با درخواست سازگار نیست.");
       }
-      if (!signal.aborted) { setDetail(value); setDetailError(""); }
-    } catch (error) { if (!signal.aborted) setDetailError(failure(error)); }
-  }, [base, selected, agentId]);
-  usePolling(load, 8_000, true, refresh);
-  usePolling(loadAnomalies, 30_000, true, refresh);
-  usePolling(loadDetail, 3_000, !!selected && (!selectedDetail || activeAnalysis(selectedDetail)), refresh);
+      if (signal.aborted) return;
+      setDetail({ id: analysisId, row: value });
+      if (activeAnalysis(value)) trackedJob.current = analysisId;
+      else if (trackedJob.current === analysisId) {
+        trackedJob.current = "";
+        bumpHistory(n => n + 1);
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        const rejected = error instanceof ApiError && [403, 404, 422].includes(error.status);
+        setDetail(previous => ({
+          id: analysisId, row: previous?.id === analysisId ? previous.row : undefined, error: failure(error),
+          retryAt: rejected ? refresh : undefined,
+        }));
+      }
+    }
+  }, [base, analysisId, agentId, done, waitForRetry, refresh]);
+  usePolling(load, 30_000, true, refresh + historyRefresh);
+  usePolling(loadAnomalies, 60_000, true, refresh);
+  usePolling(loadDetail, 3_000, !!analysisId && !done && !waitForRetry, refresh);
 
-  const select = (id: string) => { setDetailError(""); setSelected(id); };
   const submit = async () => {
-    if (lock.current) return;
-    const start = new Date(from).getTime() / 1000;
-    const end = new Date(to).getTime() / 1000;
+    if (dispatch.current || !response?.worker_enabled || unavailable) return;
+    const start = Date.parse(from) / 1000;
+    const end = Date.parse(to) / 1000;
     if (period === "custom" && (!Number.isFinite(start) || !Number.isFinite(end) ||
-        end - start < 60 || end - start > 720 * 3600 || end > Date.now() / 1000)) {
+        start < 0 || end - start < 60 || end - start > 720 * 3600 || end > Date.now() / 1000)) {
       setSubmitError("یک بازهٔ گذشته با طول یک دقیقه تا ۳۰ روز انتخاب کنید.");
       return;
     }
     const interval = period === "custom" ? { start_epoch: start, end_epoch: end } : { hours: Number(period) };
     const key = JSON.stringify(interval);
     if (pending.current?.window !== key) pending.current = { key: requestKey(), window: key };
-    lock.current = true; setBusy(true); setSubmitError("");
+    const controller = new AbortController();
+    dispatch.current = controller;
+    setBusy(true); setSubmitError(""); setSubmitted("");
     try {
-      const created = await api.post<{ id: string }>(base + "/analyses", { request_key: pending.current.key, ...interval });
-      if (!created?.id) throw new Error("شناسهٔ تحلیل دریافت نشد.");
+      const created = await api.post<{ id: string }>(base + "/analyses", { request_key: pending.current.key, ...interval },
+        { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (typeof created?.id !== "string" || !/^epa_[a-f0-9]{32}$/.test(created.id)) throw new Error("شناسهٔ تحلیل دریافت نشد.");
       pending.current = undefined;
-      select(created.id);
+      trackedJob.current = created.id;
+      setSubmitted(created.id);
       setPage(0);
-      bump(n => n + 1);
-    } catch (error) { setSubmitError(failure(error)); }
-    finally { lock.current = false; setBusy(false); }
+      bumpHistory(n => n + 1);
+      navigate(endpointReportRoute(agentId, created.id));
+    } catch (error) {
+      if (!controller.signal.aborted) setSubmitError(failure(error));
+    } finally {
+      dispatch.current = undefined;
+      if (!controller.signal.aborted) setBusy(false);
+    }
   };
 
   return <div className="performance">
     <Card title="تحلیل سلامت عامل" extra={<StatusPill state={status} />}>
       {response && <p className="small muted">حالت پذیرش خودکار · {label(response.mode)}</p>}
-      {response?.worker_enabled === false && <p>کارگر تحلیل هوش مصنوعی غیرفعال است.</p>}
+      {unavailable && <p role="status">{unavailable}</p>}
       <form className="row wrap" onSubmit={e => { e.preventDefault(); void submit(); }}>
         <label className="perf-select">بازهٔ تحلیل<select value={period} onChange={e => setPeriod(e.target.value as keyof typeof windows)}>
           {Object.entries(windows).map(([key, caption]) => <option key={key} value={key}>{caption}</option>)}
@@ -178,23 +213,32 @@ export default function EndpointAnalysis({ agentId, status, initialAnalysis }: {
         {period === "custom" && <>
           <label className="perf-select">شروع، زمان دستگاه<input className="input" type="datetime-local" required value={from} onChange={e => setFrom(e.target.value)} /></label>
           <label className="perf-select">پایان، زمان دستگاه<input className="input" type="datetime-local" required value={to} onChange={e => setTo(e.target.value)} /></label>
+          <small className="muted"><bdi>{localZone}</bdi></small>
         </>}
-        <button className="btn primary" disabled={busy || !response?.worker_enabled} type="submit">تحلیل عامل</button>
+        <button className="btn primary" disabled={busy || !response?.worker_enabled || !!unavailable} type="submit">
+          {busy ? "در حال ثبت درخواست…" : "شروع تحلیل"}
+        </button>
       </form>
       {submitError && <p role="alert">{submitError}</p>}
+      {submitted && analysisId === submitted && !selectedDetail && !detailError && <p role="status">درخواست تحلیل ثبت شد.</p>}
     </Card>
     <Card title="تحلیل‌های قبلی">
       {listError && <ErrorState message={listError} onRetry={() => bump(n => n + 1)} />}
       {!response && !listError && <SkeletonRows rows={3} />}
-      {response && (response.items.length ? <ul>{response.items.map(row => <li key={row.id}>
-        <button className="btn ghost sm" type="button" onClick={() => select(row.id)} aria-pressed={selected === row.id}>
-          {stamp(row.created_at)} · {endpointLabel(row.status)} {row.health && <>· {endpointLabel(row.health)}</>}
-        </button>
-      </li>)}</ul> : <EmptyState title="تحلیلی ثبت نشده است" />)}
+      {response && (response.items.length ? <div className="table-wrap"><table className="data" aria-label="تحلیل‌های قبلی">
+        <thead><tr><th>ایجاد</th><th>بازهٔ تحلیل</th><th>وضعیت</th><th>سلامت</th><th>یافته</th><th>گزارش</th></tr></thead>
+        <tbody>{response.items.map(row => <tr key={row.id}>
+          <td>{stamp(row.created_at)}</td><td>{stamp(row.start_epoch)} – {stamp(row.end_epoch)}</td>
+          <td>{endpointLabel(row.status)}</td><td>{row.health ? endpointLabel(row.health) : "—"}</td>
+          <td dir="auto">{row.first_finding || row.summary || "—"}</td>
+          <td><Link className="btn ghost sm" to={endpointReportRoute(agentId, row.id)}
+            aria-current={analysisId === row.id ? "page" : undefined}>مشاهدهٔ گزارش</Link></td>
+        </tr>)}</tbody>
+      </table></div> : <EmptyState title="تحلیلی ثبت نشده است" />)}
       <PageButtons page={page} more={!!response?.has_more} setPage={setPage} />
     </Card>
     {detailError && <ErrorState message={detailError} onRetry={() => bump(n => n + 1)} />}
-    {selected && !selectedDetail && !detailError && <div role="status"><SkeletonRows rows={2} /></div>}
+    {analysisId && !selectedDetail && !detailError && <div role="status" aria-label="دریافت گزارش تحلیل"><SkeletonRows rows={2} /></div>}
     {selectedDetail && <AnalysisReport row={selectedDetail} />}
     <Card title="ناهنجاری‌های ۳۰ روز اخیر">
       {anomalyError && <ErrorState message={anomalyError} onRetry={() => bump(n => n + 1)} />}

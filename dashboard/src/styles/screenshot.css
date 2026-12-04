@@ -1,0 +1,28 @@
+.screenshot-preview { margin-top: 12px; }
+.screenshot-preview-button {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: zoom-in;
+}
+.screenshot-preview img, .screenshot-canvas img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 70dvh;
+  object-fit: contain;
+}
+.screenshot-preview .row { gap: 10px; margin-top: 6px; }
+.modal.screenshot-dialog { width: min(96vw, 2400px); max-width: 96vw; padding: clamp(8px, 2vw, 22px); }
+.screenshot-canvas {
+  margin-top: 10px;
+  max-height: 68dvh;
+  overflow: auto;
+  background: var(--bg);
+}
+.screenshot-canvas img { margin: auto; max-height: 68dvh; }
+.screenshot-canvas img.original-size { max-width: none; max-height: none; }

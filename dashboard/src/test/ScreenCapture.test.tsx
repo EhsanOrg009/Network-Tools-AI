@@ -77,3 +77,24 @@ it("aborts an in-flight status request and leaves the artifact unread", async ()
   expect(signal?.aborted).toBe(true);
   expect(fetchImage).not.toHaveBeenCalled();
 });
+
+it("opens the original PNG in a viewport viewer with a native-size option", async () => {
+  vi.mocked(api.post).mockResolvedValue({ task_id: "task_test" });
+  vi.mocked(api.get).mockResolvedValue({ status: "succeeded" });
+  const fetchImage = vi.fn().mockResolvedValue({ ok: true, blob: async () => new Blob(["image"]) });
+  vi.stubGlobal("fetch", fetchImage);
+  vi.stubGlobal("URL", Object.assign(class extends URL {}, {
+    createObjectURL: vi.fn().mockReturnValue("blob:wide"), revokeObjectURL: vi.fn(),
+  }));
+  const { unmount } = render(<ScreenCapture agentId="agt_test" />);
+  fireEvent.click(screen.getByRole("button", { name: "دریافت تصویر صفحه" }));
+  fireEvent.click(await screen.findByRole("button", { name: "باز کردن تصویر در نمایشگر بزرگ" }));
+  expect(screen.getByRole("dialog")).toHaveClass("screenshot-dialog");
+  expect(screen.getByAltText("تصویر بزرگ صفحهٔ عامل")).toHaveAttribute("src", "blob:wide");
+  fireEvent.click(screen.getByRole("button", { name: "اندازه اصلی (۱:۱)" }));
+  expect(screen.getByAltText("تصویر بزرگ صفحهٔ عامل")).toHaveClass("original-size");
+  fireEvent.click(screen.getByRole("button", { name: "بستن پنجره" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(fetchImage).toHaveBeenCalledTimes(1);
+  unmount();
+});

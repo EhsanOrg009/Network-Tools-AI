@@ -3035,6 +3035,23 @@ $ErrorActionPreference = 'Stop'
 if (-not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
     throw 'An interactive desktop session is required (Windows service Session 0 cannot capture it).'
 }
+# Resolve the virtual desktop and copy its pixels in the same DPI context.
+# Fall back on older Windows builds where the thread API is unavailable.
+try {
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class NetAgentCaptureDpi {
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
+}
+'@
+    $dpi = [IntPtr]::Zero
+    try { $dpi = [NetAgentCaptureDpi]::SetThreadDpiAwarenessContext([IntPtr](-4)) } catch {}
+    if ($dpi -eq [IntPtr]::Zero) { [void][NetAgentCaptureDpi]::SetProcessDPIAware() }
+} catch {}
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
 if ($b.Width -lt 1 -or $b.Height -lt 1 -or ([long]$b.Width * $b.Height) -gt 64000000) {

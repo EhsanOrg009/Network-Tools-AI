@@ -131,8 +131,8 @@ export function MiniSpinner() {
 
 /* ---- modal ------------------------------------------------------------- */
 
-export function Dialog({ title, children, onClose, wide = false, busy = false }: {
-  title: string; children: ReactNode; onClose: () => void; wide?: boolean; busy?: boolean;
+export function Dialog({ title, children, onClose, wide = false, busy = false, className = "" }: {
+  title: string; children: ReactNode; onClose: () => void; wide?: boolean; busy?: boolean; className?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
@@ -142,7 +142,7 @@ export function Dialog({ title, children, onClose, wide = false, busy = false }:
     return () => { dialog.close(); };
   }, []);
   return createPortal(
-    <dialog ref={ref} className={`modal${wide ? " wide" : ""}`} aria-labelledby={id}
+    <dialog ref={ref} className={`modal${wide ? " wide" : ""} ${className}`} aria-labelledby={id}
       onCancel={(e) => { e.preventDefault(); if (!busy) onClose(); }}
       onClick={(e) => {
         if (e.target !== e.currentTarget || busy) return;

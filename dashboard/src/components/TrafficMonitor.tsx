@@ -6,10 +6,11 @@
  */
 
 import { useCallback, useMemo, useState } from "react";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { usePolling } from "../lib/polling";
-import { faNum, fmtDateTime } from "../lib/format";
+import { faNum, fmtDateTime, fmtTime } from "../lib/format";
 import { Card, EmptyState, ErrorState, SkeletonRows } from "./ui";
+import { byteRate } from "../lib/monitoring";
 import { TrendChart, CHART_COLORS } from "./charts";
 
 export interface TrafficSample {
@@ -30,55 +31,53 @@ export interface TrafficBundle {
   hours: number;
 }
 
-function fmtRate(kbps: number): string {
-  if (kbps >= 1024 * 1024) return `${(kbps / 1024 / 1024).toFixed(1)} GB/s`;
-  if (kbps >= 1024) return `${(kbps / 1024).toFixed(1)} MB/s`;
-  return `${faNum(Math.round(kbps))} KB/s`;
+function trafficBundle(value: unknown): TrafficBundle {
+  if (!value || typeof value !== "object" || !("samples" in value) || !Array.isArray(value.samples)) {
+    throw new Error("پاسخ تاریخچهٔ ترافیک معتبر نیست.");
+  }
+  const bundle = value as TrafficBundle;
+  const validSample = (sample: TrafficSample | null): sample is TrafficSample =>
+    !!sample && typeof sample.interface === "string" && typeof sample.ts === "string" &&
+    Number.isFinite(Date.parse(sample.ts));
+  return {
+    ...bundle,
+    samples: bundle.samples.filter(validSample),
+    latest: validSample(bundle.latest) ? bundle.latest : null,
+  };
 }
 
 export default function TrafficMonitor({ agentId }: { agentId: string }) {
-  const [data, setData] = useState<TrafficBundle | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<{ hours: number; data?: TrafficBundle; error?: string } | null>(null);
   const [hours, setHours] = useState(24);
   const [refreshKey, setRefresh] = useState(0);
+  const data = result?.hours === hours ? result.data ?? null : null;
+  const error = result?.hours === hours ? result.error : undefined;
 
   const load = useCallback(async (signal: AbortSignal) => {
     try {
-      setError(null);
-      const d = await api.get<TrafficBundle>(`/api/admin/v1/agents/${agentId}/traffic?hours=${hours}`, { signal });
-      if (!signal.aborted) setData(d);
+      const response = await api.get<unknown>(`/api/admin/v1/agents/${encodeURIComponent(agentId)}/traffic?hours=${hours}`, { signal });
+      const data = trafficBundle(response);
+      if (!signal.aborted) setResult({ hours, data });
     } catch (e) {
-      if (!signal.aborted) setError(e instanceof Error ? e.message : "خطای ناشناخته");
+      if (!signal.aborted) setResult({ hours, error: e instanceof ApiError ? e.detail
+        : e instanceof Error ? e.message : "خواندن دادهٔ ترافیک ناموفق بود." });
     }
   }, [agentId, hours]);
 
   usePolling(load, 30000, false, refreshKey);
 
-  const interfaces = useMemo(() => {
-    const set = new Set<string>();
-    for (const s of data?.samples ?? []) set.add(s.interface);
-    return [...set];
-  }, [data]);
+  const interfaces = useMemo(() => [...new Set(data?.samples.map(s => s.interface))], [data]);
+  const [iface, setIface] = useState("");
+  const selected = interfaces.includes(iface) ? iface : interfaces[0] ?? "";
+  const chartData = useMemo(() => (data?.samples ?? [])
+    .filter(s => s.interface === selected)
+    .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts))
+    .map(s => ({ date: s.ts, rx: Number.isFinite(s.rx_rate) ? s.rx_rate : null,
+      tx: Number.isFinite(s.tx_rate) ? s.tx_rate : null })), [data, selected]);
 
-  const [iface, setIface] = useState<string>("all");
-  const chartData = useMemo(() => {
-    const rows = (data?.samples ?? []).filter((s) => iface === "all" || s.interface === iface);
-    // group by timestamp so multiple interfaces share one x-axis point
-    const byTs = new Map<string, { date: string; rx: number; tx: number }>();
-    for (const s of rows) {
-      const t = new Date(s.ts);
-      const label = `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
-      const entry = byTs.get(s.ts) ?? { date: label, rx: 0, tx: 0 };
-      entry.rx += s.rx_rate ?? 0;
-      entry.tx += s.tx_rate ?? 0;
-      byTs.set(s.ts, entry);
-    }
-    return [...byTs.values()];
-  }, [data, iface]);
-
-  const latestConns = data?.latest?.connections ?? [];
-
-  const lastAt = data?.latest?.ts ?? null;
+  const connections = data?.latest?.connections;
+  const latestConns = Array.isArray(connections) ? connections.filter(c => c &&
+    typeof c.local === "string" && typeof c.remote === "string") : null;
 
   return (
     <div>
@@ -87,7 +86,7 @@ export default function TrafficMonitor({ agentId }: { agentId: string }) {
           title="نرخ Upload / Download — منبع: شمارنده‌های خود عامل"
           extra={
             <div className="row" style={{ gap: 8 }}>
-              <select className="input" style={{ width: 110 }} value={hours}
+              <select className="input" style={{ width: 110 }} aria-label="بازهٔ ترافیک" value={hours}
                 onChange={(e) => setHours(Number(e.target.value))}>
                 <option value={1}>۱ ساعت</option>
                 <option value={6}>۶ ساعت</option>
@@ -95,19 +94,18 @@ export default function TrafficMonitor({ agentId }: { agentId: string }) {
                 <option value={168}>۷ روز</option>
               </select>
               {interfaces.length > 1 && (
-                <select className="input" style={{ width: 130 }} value={iface}
+                <select className="input" style={{ width: 130 }} aria-label="رابط ترافیک" value={selected}
                   onChange={(e) => setIface(e.target.value)}>
-                  <option value="all">همه‌ی رابط‌ها</option>
                   {interfaces.map((i) => <option key={i} value={i}>{i}</option>)}
                 </select>
               )}
-              <button className="btn sm" onClick={() => setRefresh((k) => k + 1)}>↻</button>
+              <button className="btn sm" aria-label="بارگیری مجدد ترافیک" onClick={() => setRefresh((k) => k + 1)}>↻</button>
             </div>
           }
         >
           {error ? <ErrorState message={error} onRetry={() => setRefresh((k) => k + 1)} />
             : data === null ? <SkeletonRows rows={4} />
-              : chartData.length < 2 ? (
+              : !chartData.some(row => row.rx !== null || row.tx !== null) ? (
                 <EmptyState
                   title="داده‌ی کافی برای نمودار نیست"
                   hint="عامل باید با پرچم --enable-traffic اجرا شود و چند نمونه بفرستد (نرخ از اختلاف دو نمونه‌ی متوالی ساخته می‌شود)."
@@ -116,21 +114,20 @@ export default function TrafficMonitor({ agentId }: { agentId: string }) {
                 <>
                   <TrendChart
                     data={chartData}
+                    ariaLabel="روند نرخ ترافیک رابط"
+                    labelFormatter={hours > 24 ? fmtDateTime : fmtTime}
+                    valueFormatter={byteRate}
                     series={[
                       { key: "rx", label: "Download", color: CHART_COLORS.accent },
                       { key: "tx", label: "Upload", color: CHART_COLORS.accent2 },
                     ]}
                   />
-                  <div className="small muted" style={{ marginTop: 8 }}>
-                    آخرین جمع‌آوری: {lastAt ? fmtDateTime(lastAt) : "—"}
-                    {data.latest?.rx_rate != null && <> · آخرین نرخ: ↓{fmtRate(data.latest.rx_rate)} ↑{fmtRate(data.latest.tx_rate ?? 0)}</>}
-                  </div>
                 </>
               )}
         </Card>
 
         <Card title="پرونده‌ی نمونه‌ها (خام)" pad={false}>
-          {data === null ? <SkeletonRows rows={4} />
+          {error ? <EmptyState title="نمونه‌ها در دسترس نیستند" /> : data === null ? <SkeletonRows rows={4} />
             : (data.samples ?? []).length === 0 ? (
               <EmptyState title="نمونه‌ای ثبت نشده"
                 hint="عامل بدون --enable-traffic داده‌ی ترافیک نمی‌فرستد." />
@@ -145,8 +142,8 @@ export default function TrafficMonitor({ agentId }: { agentId: string }) {
                       <tr key={`${s.ts}-${s.interface}-${i}`}>
                         <td className="small muted">{fmtDateTime(s.ts)}</td>
                         <td className="small technical">{s.interface}</td>
-                        <td className="small">{s.rx_rate != null ? fmtRate(s.rx_rate) : "—"}</td>
-                        <td className="small">{s.tx_rate != null ? fmtRate(s.tx_rate) : "—"}</td>
+                        <td className="small">{s.rx_rate != null ? byteRate(s.rx_rate) : "—"}</td>
+                        <td className="small">{s.tx_rate != null ? byteRate(s.tx_rate) : "—"}</td>
                         <td className="small">{s.active_connections != null ? faNum(s.active_connections) : "—"}</td>
                       </tr>
                     ))}
@@ -158,8 +155,9 @@ export default function TrafficMonitor({ agentId }: { agentId: string }) {
       </div>
 
       <Card pad={false} title="اتصال‌های فعال در آخرین گزارش (متادیتا؛ بدون محتوا)">
-        {!latestConns || latestConns.length === 0 ? (
-          <EmptyState title="اتصال فعالی گزارش نشده"
+        {error ? <EmptyState title="اتصال‌ها در دسترس نیستند" /> : data === null ? <SkeletonRows rows={2} /> :
+        !latestConns || latestConns.length === 0 ? (
+          <EmptyState title={latestConns ? "اتصال فعالی گزارش نشده" : "نمونهٔ اتصال در دسترس نیست"}
             hint="فقط اتصال‌های TCP خودِ سیستم عامل در لحظه‌ی جمع‌آوری؛ بدون نام پروسه." />
         ) : (
           <div className="table-wrap">

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError, getToken } from "../lib/api";
 import { faNum } from "../lib/format";
-import { Card } from "./ui";
+import { Card, Dialog } from "./ui";
+import "../styles/screenshot.css";
 
 type Phase = "idle" | "requested" | "running" | "done" | "error";
 
@@ -9,12 +10,17 @@ export default function ScreenCapture({ agentId }: { agentId: string }) {
   const [phase, setPhase] = useState<Phase>("idle");
   const [message, setMessage] = useState<string | null>(null);
   const [image, setImage] = useState<{ url: string; bytes: number } | null>(null);
+  const [viewer, setViewer] = useState(false);
+  const [originalSize, setOriginalSize] = useState(false);
+  const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const active = useRef<AbortController | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>();
   const imageUrl = useRef<string>();
 
   useEffect(() => {
     setPhase("idle");
+    setViewer(false);
+    setDimensions(null);
     setImage(null);
     setMessage(null);
     return () => {
@@ -39,6 +45,8 @@ export default function ScreenCapture({ agentId }: { agentId: string }) {
       setMessage(error instanceof Error ? error.message : "خطای ناشناخته");
     };
     setPhase("requested");
+    setViewer(false);
+    setDimensions(null);
     setMessage(null);
     if (imageUrl.current) {
       URL.revokeObjectURL(imageUrl.current);
@@ -127,11 +135,25 @@ export default function ScreenCapture({ agentId }: { agentId: string }) {
         </div>
       )}
       {image && (
-        <div style={{ marginTop: 12 }}>
-          <img src={image.url} alt="تصویر صفحه‌ی endpoint" style={{ maxWidth: "100%", borderRadius: 10, border: "1px solid var(--border)" }} />
-          <div className="small muted" style={{ marginTop: 6 }}>
-            دریافت شد ({faNum(Math.round(image.bytes / 1024))} KB)
+        <div className="screenshot-preview">
+          <button className="screenshot-preview-button" type="button" aria-label="باز کردن تصویر در نمایشگر بزرگ"
+            onClick={() => { setOriginalSize(false); setViewer(true); }}>
+            <img src={image.url} alt="تصویر صفحه‌ی endpoint"
+              onLoad={({ currentTarget }) => setDimensions({ width: currentTarget.naturalWidth, height: currentTarget.naturalHeight })} />
+          </button>
+          <div className="row wrap small muted">
+            {dimensions && <bdi>{dimensions.width} × {dimensions.height}</bdi>}
+            <span>{faNum(Math.round(image.bytes / 1024))} KB</span>
+            <a className="btn ghost sm" href={image.url} download="endpoint-screenshot.png">بارگیری PNG</a>
           </div>
+          {viewer && <Dialog title="تصویر صفحهٔ عامل" className="screenshot-dialog" onClose={() => setViewer(false)}>
+            <button className="btn sm" onClick={() => setOriginalSize(value => !value)}>
+              {originalSize ? "اندازه متناسب با پنجره" : "اندازه اصلی (۱:۱)"}
+            </button>
+            <div className="screenshot-canvas" dir="ltr" tabIndex={0} aria-label="ناحیهٔ پیمایش تصویر">
+              <img className={originalSize ? "original-size" : ""} src={image.url} alt="تصویر بزرگ صفحهٔ عامل" />
+            </div>
+          </Dialog>}
         </div>
       )}
     </Card>

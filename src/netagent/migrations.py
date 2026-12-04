@@ -428,6 +428,83 @@ MIGRATIONS["017_endpoint_task_delivery"] = """
 """
 
 
+MIGRATIONS["018_endpoint_metric_history"] = """
+    CREATE TABLE endpoint_metric_progress (
+        id INTEGER PRIMARY KEY CHECK(id=1), sample_id INTEGER NOT NULL,
+        sweep_epoch REAL NOT NULL DEFAULT -1e18, sweep_id INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO endpoint_metric_progress(id,sample_id) VALUES(1, 0);
+    CREATE TABLE endpoint_metric_tails (
+        series_id INTEGER PRIMARY KEY REFERENCES metric_series(id) ON DELETE CASCADE,
+        observation TEXT NOT NULL
+    );
+    CREATE TABLE endpoint_metric_rollups (
+        series_id INTEGER NOT NULL REFERENCES metric_series(id) ON DELETE CASCADE,
+        bucket INTEGER NOT NULL,
+        samples INTEGER NOT NULL, count INTEGER NOT NULL, total REAL NOT NULL,
+        minimum REAL, maximum REAL, min_at REAL, peak_at REAL, peak_id INTEGER, histogram TEXT,
+        PRIMARY KEY(series_id,bucket)
+    ) WITHOUT ROWID;
+    CREATE INDEX idx_endpoint_rollup_age ON endpoint_metric_rollups(bucket,series_id);
+    CREATE INDEX idx_metric_series_sample_id ON metric_samples(series_id,id);
+"""
+
+
+
+MIGRATIONS["019_endpoint_anomalies"] = """
+    CREATE TABLE endpoint_detector_state (
+        series_id INTEGER PRIMARY KEY REFERENCES metric_series(id) ON DELETE CASCADE,
+        state TEXT NOT NULL
+    );
+    CREATE TABLE endpoint_incidents (
+        incident_id INTEGER PRIMARY KEY REFERENCES incidents(id),
+        agent_id TEXT NOT NULL REFERENCES endpoint_agents(id), family TEXT NOT NULL
+    );
+    CREATE INDEX idx_endpoint_incidents_agent ON endpoint_incidents(agent_id,family,incident_id DESC);
+    CREATE TABLE endpoint_anomalies (
+        id INTEGER PRIMARY KEY, series_id INTEGER NOT NULL REFERENCES metric_series(id),
+        agent_id TEXT NOT NULL REFERENCES endpoint_agents(id), family TEXT NOT NULL,
+        severity INTEGER NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL,
+        first_at REAL NOT NULL, detected_at REAL NOT NULL, last_at REAL NOT NULL, recovered_at REAL,
+        sample_first INTEGER NOT NULL, sample_peak INTEGER NOT NULL, peak_at REAL NOT NULL, peak_value REAL NOT NULL,
+        boundary REAL NOT NULL, baseline REAL, observations INTEGER NOT NULL,
+        incident_id INTEGER REFERENCES endpoint_incidents(incident_id)
+    );
+    CREATE UNIQUE INDEX idx_endpoint_anomaly_active ON endpoint_anomalies(series_id) WHERE recovered_at IS NULL;
+    CREATE INDEX idx_endpoint_anomalies_agent ON endpoint_anomalies(agent_id,last_at DESC,id DESC);
+    CREATE INDEX idx_endpoint_anomaly_incident ON endpoint_anomalies(incident_id,last_at DESC,id DESC);
+    CREATE TABLE endpoint_heartbeat_gaps (
+        agent_id TEXT NOT NULL REFERENCES endpoint_agents(id),
+        last_heartbeat REAL NOT NULL, stale_at REAL NOT NULL, next_heartbeat REAL NOT NULL,
+        PRIMARY KEY(agent_id,next_heartbeat)
+    ) WITHOUT ROWID;
+"""
+
+
+
+MIGRATIONS["020_endpoint_analysis"] = """
+    CREATE TABLE endpoint_analyses (
+        id TEXT PRIMARY KEY, agent_id TEXT NOT NULL REFERENCES endpoint_agents(id),
+        incident_id INTEGER REFERENCES endpoint_incidents(incident_id),
+        request_key TEXT, origin TEXT NOT NULL, actor TEXT NOT NULL,
+        start_epoch REAL NOT NULL, end_epoch REAL NOT NULL, hours INTEGER,
+        created_at REAL NOT NULL, started_at REAL, completed_at REAL, next_attempt REAL NOT NULL,
+        claim TEXT, lease_until REAL, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+        model TEXT, prompt_version TEXT NOT NULL, usage TEXT, evidence TEXT, report TEXT, health TEXT, error TEXT,
+        UNIQUE(agent_id,request_key)
+    );
+    CREATE INDEX idx_endpoint_analysis_agent ON endpoint_analyses(agent_id,created_at DESC,id);
+    CREATE INDEX idx_endpoint_analysis_pending ON endpoint_analyses(next_attempt,created_at) WHERE status='PENDING';
+    CREATE INDEX idx_endpoint_analysis_active ON endpoint_analyses(status)
+        WHERE status IN ('PENDING','COLLECTING','PREPARING','ANALYZING');
+    CREATE INDEX idx_endpoint_analysis_lease ON endpoint_analyses(lease_until) WHERE claim IS NOT NULL;
+    CREATE UNIQUE INDEX idx_endpoint_incident_auto ON endpoint_analyses(incident_id) WHERE origin='automatic';
+    CREATE INDEX idx_ai_actions_kind_status ON ai_action_proposals(kind,status,id);
+    CREATE INDEX idx_ai_actions_status_id ON ai_action_proposals(status,id);
+"""
+
+
+
 def apply_migrations(connection):
     for name, sql in sorted(MIGRATIONS.items()):
         if connection.execute("SELECT 1 FROM meta WHERE key = ?", (f"migration:{name}",)).fetchone():

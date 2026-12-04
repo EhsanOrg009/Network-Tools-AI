@@ -129,6 +129,9 @@ def test_server_store_and_lost_response_are_recovered_after_sample_retention(ful
     assert db._conn.execute("SELECT COUNT(*) FROM metric_samples").fetchone()[0] == 1
     original = agent.spool.db.execute("SELECT payload_json FROM metric_outbox").fetchone()[0]
     agent.spool.close()
+    from netagent.services.endpoint_history import materialize
+
+    materialize(db, full_client.app.state.settings, 1_000)
     assert db.purge_metric_samples(keep_days=30) == 1
     restored = endpoint_module.EndpointAgent(endpoint_module.build_parser().parse_args([
         "run", "--state-file", str(agent.state.path),

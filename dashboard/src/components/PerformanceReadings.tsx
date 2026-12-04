@@ -4,7 +4,7 @@ import {
   bytes, finite, missing, monitoringStatus, measurementStatus, percent, chartRows, utcMillis,
   type AgentPerformanceBundle, type HistoryPoint, type MetricValue, type MonitoringResource,
 } from "../lib/monitoring";
-import { TrendChart } from "./charts";
+import { CHART_COLORS, TrendChart } from "./charts";
 import { Skeleton } from "./ui";
 
 export function CollectionBadge({ state }: { state?: string }) {
@@ -60,11 +60,15 @@ export function HistoryChart({ label, history, samples, series, format = percent
   const start = end - history.hours * 3_600_000;
   const bucket = (end - start) / (history.points - 1);
   const lines = series.map((s) => ({ ...s, maxGapMs: Math.max(30_000, (finite(s.interval) ? s.interval : 0) * 3000, 2 * bucket) }));
-  const data = chartRows(samples ?? [], series.map((s) => s.key), start, end);
+  const peaks = series.filter(s => samples?.some(row => finite(row[s.key + "_peak"]) && row[s.key + "_peak"] !== row[s.key]))
+    .map((s, index) => ({ ...s, key: s.key + "_peak", label: `اوج ${s.label}`,
+      color: index % 2 === 0 ? CHART_COLORS.danger : CHART_COLORS.muted,
+      maxGapMs: lines.find(line => line.key === s.key)?.maxGapMs }));
+  const data = chartRows(samples ?? [], [...lines, ...peaks].map((s) => s.key), start, end);
   if (!data.some((row) => series.some((s) => finite(row[s.key])))) {
     return <p className="perf-empty">در این بازه نمونهٔ معتبر برای {label} ثبت نشده است.</p>;
   }
-  return <TrendChart data={data} series={lines} ariaLabel={label} timeWindow={{ start, end }}
+  return <TrendChart data={data} series={[...lines, ...peaks]} ariaLabel={label} timeWindow={{ start, end }}
     upperBound={format === percent ? 100 : undefined} labelFormatter={fmtDateTime}
     tickFormatter={(iso) => (history.hours >= 24 ? axisDay : axisTime).format(new Date(iso))}
     valueFormatter={format} />;

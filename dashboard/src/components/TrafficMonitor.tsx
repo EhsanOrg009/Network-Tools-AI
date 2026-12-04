@@ -10,6 +10,8 @@ import { api, ApiError } from "../lib/api";
 import { usePolling } from "../lib/polling";
 import { faNum, fmtDateTime, fmtTime } from "../lib/format";
 import { Card, EmptyState, ErrorState, SkeletonRows } from "./ui";
+import { usePerformance } from "../lib/usePerformance";
+import { HistoryChart } from "./PerformanceReadings";
 import { byteRate } from "../lib/monitoring";
 import { TrendChart, CHART_COLORS } from "./charts";
 
@@ -49,20 +51,23 @@ function trafficBundle(value: unknown): TrafficBundle {
 export default function TrafficMonitor({ agentId }: { agentId: string }) {
   const [result, setResult] = useState<{ hours: number; data?: TrafficBundle; error?: string } | null>(null);
   const [hours, setHours] = useState(24);
+  const [nativeInterface, setNativeInterface] = useState("");
+  const native = usePerformance(agentId, hours, "", nativeInterface);
+  const legacyHours = Math.min(168, hours);
   const [refreshKey, setRefresh] = useState(0);
   const data = result?.hours === hours ? result.data ?? null : null;
   const error = result?.hours === hours ? result.error : undefined;
 
   const load = useCallback(async (signal: AbortSignal) => {
     try {
-      const response = await api.get<unknown>(`/api/admin/v1/agents/${encodeURIComponent(agentId)}/traffic?hours=${hours}`, { signal });
+      const response = await api.get<unknown>(`/api/admin/v1/agents/${encodeURIComponent(agentId)}/traffic?hours=${legacyHours}`, { signal });
       const data = trafficBundle(response);
       if (!signal.aborted) setResult({ hours, data });
     } catch (e) {
       if (!signal.aborted) setResult({ hours, error: e instanceof ApiError ? e.detail
         : e instanceof Error ? e.message : "خواندن دادهٔ ترافیک ناموفق بود." });
     }
-  }, [agentId, hours]);
+  }, [agentId, hours, legacyHours]);
 
   usePolling(load, 30000, false, refreshKey);
 
@@ -77,22 +82,39 @@ export default function TrafficMonitor({ agentId }: { agentId: string }) {
 
   const connections = data?.latest?.connections;
   const latestConns = Array.isArray(connections) ? connections.filter(c => c &&
-    typeof c.local === "string" && typeof c.remote === "string") : null;
+    typeof c.local === "string" && typeof c.remote === "string")
+    .map(c => ({ ...c, state: typeof c.state === "string" ? c.state : null })) : null;
 
   return (
     <div>
+      <Card title="پهنای باند رابط از متریک‌های عامل"
+        extra={<div className="row wrap">
+          <label className="perf-select">بازهٔ ترافیک<select value={hours} onChange={e => setHours(Number(e.target.value))}>
+            <option value={1}>۱ ساعت</option><option value={24}>۲۴ ساعت</option>
+            <option value={168}>۷ روز</option><option value={720}>۳۰ روز</option>
+          </select></label>
+          {!!native.latest?.interfaces.some(row => row.resource_id) && <label className="perf-select">رابط شبکه
+            <select value={nativeInterface} onChange={e => setNativeInterface(e.target.value)}>
+              <option value="">انتخاب خودکار</option>
+              {native.latest.interfaces.filter(row => row.resource_id).map(row =>
+                <option key={row.resource_id} value={row.resource_id!}>{row.name}</option>)}
+            </select>
+          </label>}
+        </div>}>
+        {native.error && <ErrorState message={native.error} onRetry={native.retry} />}
+        {native.latest?.agent_status === "stale" && <p className="small muted">عامل در دسترس نیست. داده‌های موجود تاریخی‌اند.</p>}
+        {native.history?.history_truncated && <p className="small muted">بخشی از تاریخچه محدود است.</p>}
+        <HistoryChart label="تاریخچهٔ پهنای باند رابط" history={native.history} samples={native.history?.interface_history}
+          error={native.error} format={byteRate} series={[
+            { key: "rx_bytes_per_sec", label: "دریافت", color: CHART_COLORS.accent },
+            { key: "tx_bytes_per_sec", label: "ارسال", color: CHART_COLORS.accent2 },
+          ]} />
+      </Card>
       <div className="grid-half" style={{ marginBottom: 14 }}>
         <Card
-          title="نرخ Upload / Download — منبع: شمارنده‌های خود عامل"
+          title="نرخ در گزارش اختیاری ترافیک"
           extra={
             <div className="row" style={{ gap: 8 }}>
-              <select className="input" style={{ width: 110 }} aria-label="بازهٔ ترافیک" value={hours}
-                onChange={(e) => setHours(Number(e.target.value))}>
-                <option value={1}>۱ ساعت</option>
-                <option value={6}>۶ ساعت</option>
-                <option value={24}>۲۴ ساعت</option>
-                <option value={168}>۷ روز</option>
-              </select>
               {interfaces.length > 1 && (
                 <select className="input" style={{ width: 130 }} aria-label="رابط ترافیک" value={selected}
                   onChange={(e) => setIface(e.target.value)}>
@@ -103,6 +125,7 @@ export default function TrafficMonitor({ agentId }: { agentId: string }) {
             </div>
           }
         >
+          {hours > legacyHours && <p className="small muted">گزارش‌های اختیاری حداکثر ۷ روز را پوشش می‌دهند.</p>}
           {error ? <ErrorState message={error} onRetry={() => setRefresh((k) => k + 1)} />
             : data === null ? <SkeletonRows rows={4} />
               : !chartData.some(row => row.rx !== null || row.tx !== null) ? (

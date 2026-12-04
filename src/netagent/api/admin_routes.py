@@ -1101,25 +1101,26 @@ def get_ai_question(
 )
 def list_ai_actions(
     request: Request,
-    status: str | None = Query(None, description="فیلتر وضعیت."),
+    status: str | None = Query(None, max_length=20, description="فیلتر وضعیت."),
     limit: int = Query(100, ge=1, le=500, description="حداکثر تعداد ردیف."),
-    offset: int = Query(0, ge=0, description="صفحه‌بندی."),
+    offset: int = Query(0, ge=0, le=100_000, description="صفحه‌بندی."),
+    kind: str | None = Query(None, max_length=64, description="نوع پیشنهاد، از جمله endpoint_recommendation."),
     authorization: str | None = Header(default=None, description="هدر `Authorization: Bearer <ADMIN_API_TOKEN>`."),
     x_admin_actor: str | None = Header(default=None, description="برچسب اختیاری مدیر."),
 ) -> dict[str, Any]:
     db, _ = _ctx(request)
     _guard(request, authorization, x_admin_actor)
-    items = db.list_ai_actions(status=status, limit=limit, offset=offset)
-    return {"items": items}
+    items = db.list_ai_actions(status=status, limit=limit + 1, offset=offset, kind=kind)
+    return {"items": items[:limit], "has_more": len(items) > limit}
 
 
 @router.post(
     "/ai-actions/{action_id}/approve",
     tags=["پیشنهادهای عملکرد هوشمند"],
-    summary="تأیید و اجرای یک پیشنهاد بررسی",
+    summary="تأیید پیشنهاد و ثبت تصمیم مدیر",
     description=(
-        "تنها مسیر OBSERVED → اجرا. برای اقدام جاری اول بررسی هوشمند روی هدف می‌آید؛ "
-        "پیشنهاد با حسابرسی تصمیم مدیر به EXECUTED/FAILED می‌رسد."
+        "پیشنهاد بررسی روی هدف از همین مسیرِ حسابرسی‌شده اجرا می‌شود. "
+        "تأیید پیشنهاد سلامت عامل فقط تصمیم مدیر برای پیگیری دستی را ثبت می‌کند."
     ),
     responses=_responses(
         "پیشنهاد با نتیجه/آی‌دی اجرا.",
@@ -1141,6 +1142,13 @@ def approve_ai_action(
         raise HTTPException(status_code=404, detail="پیشنهادی با این شناسه نیست.")
     if action["status"] != "OBSERVED":
         raise HTTPException(status_code=409, detail="پیشنهاد در وضعیت تأییدپذیر نیست.")
+    if action["kind"] == "endpoint_recommendation":
+        with db.transaction():
+            if not db.decide_ai_action(action_id, decided_by=actor, status="APPROVED"):
+                raise HTTPException(status_code=409, detail="پیشنهاد در وضعیت تأییدپذیر نیست.")
+            db.record_audit(actor=actor, action="action.approve", target=action_id,
+                            detail={"outcome": "APPROVED", "execution": "manual"})
+        return db.get_ai_action(action_id)
     if action["kind"] != "run_investigation":
         raise HTTPException(status_code=422, detail="این نوع پیشنهاد فعلاً قابل اجرا نیست.")
     # Persist the administrator's decision before execution. Concurrent
@@ -1198,9 +1206,10 @@ def reject_ai_action(
     actor = _guard(request, authorization, x_admin_actor)
     if not db.get_ai_action(action_id):
         raise HTTPException(status_code=404, detail="پیشنهادی با این شناسه نیست.")
-    if not db.decide_ai_action(action_id, decided_by=actor, status="REJECTED"):
-        raise HTTPException(status_code=409, detail="پیشنهاد در وضعیت قابل رد نیست.")
-    db.record_audit(actor=actor, action="action.reject", target=action_id)
+    with db.transaction():
+        if not db.decide_ai_action(action_id, decided_by=actor, status="REJECTED"):
+            raise HTTPException(status_code=409, detail="پیشنهاد در وضعیت قابل رد نیست.")
+        db.record_audit(actor=actor, action="action.reject", target=action_id)
     return db.get_ai_action(action_id)  # type: ignore[return-value]
 
 

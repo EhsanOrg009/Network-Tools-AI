@@ -208,6 +208,7 @@ def heartbeat(
         agent["id"],
         claimed_ips=body.claimed_ips,
         heartbeat_interval=settings.agent_heartbeat_interval_seconds,
+        stale_after=settings.agent_heartbeat_timeout_seconds,
         agent_version=body.agent_version,
         hostname=body.hostname,
         platform=body.platform.os_family if body.platform else None,

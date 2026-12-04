@@ -200,9 +200,11 @@ def analyze(request: Request, sid: Subject, body: ManualRequest, actor: Actor):
         key = str(UUID(body.request_key))
     except ValueError as exc:
         raise HTTPException(422, "شناسهٔ درخواست نامعتبر است") from exc
-    return {
-        "job_id": checked(request_manual, request.app.state.db.intel, sid, actor, key, body.investigation)
-    }
+    db = request.app.state.db
+    with db.read_connection() as sql:
+        if sql.execute("SELECT 1 FROM endpoint_incidents WHERE incident_id=?", (sid,)).fetchone():
+            raise HTTPException(409, "تحلیل رخداد متریک از صفحهٔ همین عامل در دسترس است")
+    return {"job_id": checked(request_manual, db.intel, sid, actor, key, body.investigation)}
 
 
 @router.post(

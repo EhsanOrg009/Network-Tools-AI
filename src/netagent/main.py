@@ -13,6 +13,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from netagent import __version__
 from netagent.agent.llm_client import LLMClient
+from netagent.api.endpoint_intelligence_routes import router as endpoint_intelligence_router
 from netagent.api.intelligence_routes import router as intelligence_router
 from netagent.api.agent_routes import router as agent_router
 from netagent.api.admin_routes import admin_access, router as admin_router
@@ -221,6 +222,7 @@ def create_app(settings: Settings | None = None, start_monitor: bool | None = No
     app.include_router(router, dependencies=[Depends(admin_access)])
     app.include_router(agent_router)
     app.include_router(admin_router, dependencies=[Depends(admin_access)])
+    app.include_router(endpoint_intelligence_router, dependencies=[Depends(admin_access)])
     app.include_router(intelligence_router, dependencies=[Depends(admin_access)])
     app.include_router(dashboard_router, dependencies=[Depends(admin_access)])
 

@@ -70,6 +70,8 @@ class IntelligenceStore:
         ]
 
     def put_rule(self, rule: Rule, actor: str):
+        if rule.rule_id == "endpoint-telemetry":
+            raise Conflict("این شناسه برای قواعد متریک عامل رزرو شده است")
         with self.db.transaction():
             existing = {r.rule_id: r for r in self.rules()}
             old = existing.get(rule.rule_id)

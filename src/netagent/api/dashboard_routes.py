@@ -271,7 +271,7 @@ def event_stats(
 def agent_performance(
     request: Request,
     agent_id: str = ApiPath(..., min_length=1, max_length=128, description="شناسهٔ عامل ثبت‌شده برای پایش عملکرد."),
-    hours: int = Query(24, ge=1, le=168, description="بازهٔ تاریخچه بر حسب ساعت؛ حداکثر ۱۶۸ ساعت."),
+    hours: int = Query(24, ge=1, le=720, description="بازهٔ تاریخچه بر حسب ساعت؛ ۱ تا ۱۶۸ یا ۷۲۰ ساعت."),
     points: int = Query(240, ge=2, le=1000, description="حداکثر نقاط هر تاریخچه؛ آخرین مشاهده در هر بازهٔ زمانی."),
     include_history: bool = Query(True, description="برای تازه‌سازی فقط مقادیر جاری، false بفرستید."),
     interface_resource: str | None = Query(None, min_length=1, max_length=256, description="شناسهٔ رابط همین عامل برای نمودار؛ پیش‌فرض اولین رابط موجود."),

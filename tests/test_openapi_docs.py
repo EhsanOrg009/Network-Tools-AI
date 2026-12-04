@@ -52,6 +52,10 @@ EXPECTED_ENDPOINTS = {
     ("GET", "/api/admin/v1/agents"),
     ("GET", "/api/admin/v1/agents/{agent_id}"),
     ("GET", "/api/admin/v1/agents/{agent_id}/traffic"),
+    ("GET", "/api/admin/v1/agents/{agent_id}/anomalies"),
+    ("GET", "/api/admin/v1/agents/{agent_id}/analyses"),
+    ("POST", "/api/admin/v1/agents/{agent_id}/analyses"),
+    ("GET", "/api/admin/v1/agents/{agent_id}/analyses/{analysis_id}"),
     ("POST", "/api/admin/v1/agents/{agent_id}/revoke"),
     ("POST", "/api/admin/v1/agents/{agent_id}/scripts"),
     ("POST", "/api/admin/v1/agents/{agent_id}/console/sessions"),
@@ -261,9 +265,10 @@ def test_investigation_example_matches_scope_rules(openapi):
     assert example["status"] == "queued"
 
 
-def test_every_endpoint_has_a_200_response_example(openapi):
+def test_every_endpoint_has_a_success_response_example(openapi):
     for (method, path), op in _operations(openapi).items():
-        content = op["responses"]["200"].get("content") or {}
+        status = "202" if (method, path) == ("POST", "/api/admin/v1/agents/{agent_id}/analyses") else "200"
+        content = op["responses"][status].get("content") or {}
         if "application/json" not in content or any(
             mt.startswith("image/") for mt in content
         ):

@@ -216,6 +216,7 @@ def test_windows_screenshot_larger_than_command_stdout_cap_and_artifact_retry(fu
     paths = []
     def powershell(argv, *, timeout, env):
         assert "CopyFromScreen" in argv[-1] and "ToBase64String" not in argv[-1]
+        assert argv[-1].index("SetThreadDpiAwarenessContext") < argv[-1].index("::VirtualScreen")
         path = Path(env["NETAGENT_CAPTURE_FILE"])
         paths.append(path)
         path.write_bytes(png)

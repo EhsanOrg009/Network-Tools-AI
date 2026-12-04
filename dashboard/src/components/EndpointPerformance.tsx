@@ -103,7 +103,7 @@ export default function EndpointPerformance({ agent, inventory }: { agent: Agent
       <span className="small muted">آخرین دریافت داشبورد <Time at={data?.generated_at} /> · زمان تهران</span></div>
       <label className="perf-select">بازهٔ تاریخچه
         <select value={hours} onChange={(event) => setHours(Number(event.target.value))}>
-          {[1, 6, 24, 168].map((h) => <option key={h} value={h}>{h === 168 ? "۷ روز اخیر" : quantity(h) + " ساعت اخیر"}</option>)}
+          {[1, 6, 24, 168, 720].map((h) => <option key={h} value={h}>{h === 720 ? "۳۰ روز اخیر" : h === 168 ? "۷ روز اخیر" : quantity(h) + " ساعت اخیر"}</option>)}
         </select>
       </label>
     </div>
@@ -115,6 +115,7 @@ export default function EndpointPerformance({ agent, inventory }: { agent: Agent
       {data.freshness === "stale" && <div className="perf-notice"><CollectionBadge state="stale" /> آخرین جمع‌آوری موفق <Time at={data.last_successful_collection_at} /></div>}
       {utcMillis(data.last_collected_at) == null && <div className="perf-notice">هنوز نمونهٔ متریک از این عامل دریافت نشده است.</div>}
       {data.truncated && <div className="perf-notice">تعداد منابع به سقف نمایش API رسیده است. فهرست و شمارش منابع محدود است.</div>}
+      {history?.history_truncated && <div className="perf-notice">بخشی از نمونه‌ها هنوز در تاریخچهٔ تجمیعی آماده نیست.</div>}
       <Summary data={data} selected={iface} />
       <div className="perf-charts">
         <Card title="پردازنده" extra={<CollectionBadge state={data.collector_statuses.cpu?.status} />}>
@@ -141,6 +142,10 @@ export default function EndpointPerformance({ agent, inventory }: { agent: Agent
         </Card>
       </div>
       <Filesystems data={data} />
+      {data.filesystems.length > 0 && <Card title={<>تاریخچهٔ مصرف فایل‌سیستم <bdi>{history?.filesystem_history_name}</bdi></>}>
+        <HistoryChart label="تاریخچهٔ مصرف فایل‌سیستم" history={history} samples={history?.filesystem_history}
+          error={error} series={[{ key: "used_percent", label: "مصرف", color: CHART_COLORS.warn }]} />
+      </Card>}
       <Disks data={data} history={history} error={error} selected={disk} onSelect={setDisk} />
       <Interfaces data={data} history={history} error={error} selected={iface} onSelect={setIface} inventory={inventory} />
       <Services data={data} platform={agent.platform} />

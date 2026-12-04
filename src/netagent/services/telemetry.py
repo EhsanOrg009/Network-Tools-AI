@@ -11,6 +11,7 @@ from typing import Any
 from netagent.config import Settings
 from netagent.database import Database
 from netagent.services.agents import agent_public_view
+from netagent.services.endpoint_history import MAX_HOURS, history_points
 from netagent.services.endpoint_catalog import CATEGORIES, ENDPOINT_ITEMS, configured_services
 from netagent.services.metric_store import MetricStore, counter_rates
 
@@ -72,7 +73,7 @@ def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settin
     agent = db.get_agent(agent_id)
     if agent is None:
         return None
-    if not 1 <= hours <= 168 or not 2 <= points <= 1000:
+    if (not 1 <= hours <= 168 and hours != MAX_HOURS) or not 2 <= points <= 1000:
         raise ValueError("bounded hours/points required")
     now = float(now_epoch if now_epoch is not None else time.time())
     if not math.isfinite(now):
@@ -120,22 +121,28 @@ def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settin
             metric["status"] = "agent_offline" if not online else ("stale" if metric["stale"] else "available")
             host_metrics["system.uptime_seconds"] = metric
 
-    def history(mapping, resource_name="", rates=False):
+    series_ids = {(row["metric_key"], row["resource_name"]): row["id"] for row in series}
+    history_truncated = False
+
+    def history(mapping, resource_name=""):
+        nonlocal history_truncated
         if not include_history:
             return []
         result = {}
-        width = max(0.001, (now-start)/(points-1))
         for key, field in mapping:
-            if key not in catalog:
+            series_id = series_ids.get((key, resource_name))
+            if series_id is None:
                 continue
-            rows = (metric_store.query_counter_rates if rates else metric_store.query_history)(
-                metric_key=key, agent_id=agent_id, resource_name=resource_name, since_epoch=start, until_epoch=now, points=points)
+            rows, capped = history_points(db, series_id, start, now, points, interval=settings.agent_metrics_interval_seconds)
+            history_truncated |= capped
             for row in rows:
-                bucket = min(points-1, int((row["ts_epoch"]-start)/width))
-                record = result.setdefault(bucket, {"ts": row["ts"], "ts_epoch": row["ts_epoch"], **{f: None for _, f in mapping}})
+                record = result.setdefault(row["bucket"], {
+                    "ts": row["ts"], "ts_epoch": row["ts_epoch"], **{f: None for _, f in mapping}
+                })
                 if row["ts_epoch"] >= record["ts_epoch"]:
                     record.update(ts=row["ts"], ts_epoch=row["ts_epoch"])
-                record[field] = row.get("rate_per_sec" if rates else "value_numeric")
+                record[field] = row["average"]
+                record[field + "_peak"] = row["maximum"]
         return [result[bucket] for bucket in sorted(result)]
 
     def resources(prefix_or_keys, resource_type, fields, limit):
@@ -260,12 +267,17 @@ def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settin
         raise ValueError("unknown interface resource for this agent")
     if disk_resource and not any(row["resource_id"] == disk_resource for row in disks):
         raise ValueError("unknown disk resource for this agent")
-    interface_history = history((("network.interface.rx_bytes", "rx_bytes_per_sec"), ("network.interface.tx_bytes", "tx_bytes_per_sec")), selected_interface, rates=True) if selected_interface else []
+    interface_history = history((("network.interface.rx_bytes", "rx_bytes_per_sec"), ("network.interface.tx_bytes", "tx_bytes_per_sec")), selected_interface) if selected_interface else []
     for row in interface_history:
-        row.update(interface=selected_interface, rx_rate_bps=row["rx_bytes_per_sec"]*8 if row["rx_bytes_per_sec"] is not None else None,
+        row.update(interface=selected_interface, rx_rate_bps_peak=8*row["rx_bytes_per_sec_peak"] if row.get("rx_bytes_per_sec_peak") is not None else None,
+                   tx_rate_bps_peak=8*row["tx_bytes_per_sec_peak"] if row.get("tx_bytes_per_sec_peak") is not None else None,
+                   rx_rate_bps=row["rx_bytes_per_sec"]*8 if row["rx_bytes_per_sec"] is not None else None,
                    tx_rate_bps=row["tx_bytes_per_sec"]*8 if row["tx_bytes_per_sec"] is not None else None)
-    disk_history = history((("system.disk.io.read_bytes", "read_bytes_per_sec"), ("system.disk.io.write_bytes", "write_bytes_per_sec")), selected_disk, rates=True) if selected_disk else []
+    disk_history = history((("system.disk.io.read_bytes", "read_bytes_per_sec"), ("system.disk.io.write_bytes", "write_bytes_per_sec")), selected_disk) if selected_disk else []
 
+    filesystem = root or next((row for row in filesystems if row["resource_active"]), None)
+    filesystem_history = history((("system.disk.filesystem.used_percent", "used_percent"),),
+                                 filesystem["resource_id"]) if filesystem else []
     return {"agent_id": agent_id, "agent_status": agent_status, "freshness": freshness, "hours": hours, "points": points,
             "last_collected_at": _iso_from_epoch(last_epoch), "last_collected_epoch": last_epoch,
             "last_successful_collection_at": _iso_from_epoch(last_success), "generated_at": _iso_from_epoch(now),
@@ -275,8 +287,10 @@ def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settin
                                                          ("system.cpu.iowait_percent", "iowait"), ("system.cpu.load", "load1")))},
             "memory": {"history": history((("system.memory.used_percent", "memory_used_percent"), ("system.swap.used_percent", "swap_used_percent"),
                                            ("system.memory.used_bytes", "memory_used_bytes"), ("system.memory.available", "memory_available_bytes")))},
-            "filesystems": filesystems, "disks": disks, "disk_history": disk_history, "disk_history_resource": selected_disk,
+            "filesystems": filesystems, "filesystem_history": filesystem_history,
+            "filesystem_history_name": filesystem["name"] if filesystem else None, "disks": disks, "disk_history": disk_history, "disk_history_resource": selected_disk,
             "interfaces": interfaces, "interface_history": interface_history, "interface_history_resource": selected_interface,
             "services": services, "configured_services": sorted(service_allowlist), "sensors": sensors,
             "truncated": truncated or fs_truncated or disk_truncated or interface_truncated or service_truncated or sensor_truncated or core_truncated,
-            "history_sampling": "latest_observation_per_time_bucket; counter intervals use monotonic time"}
+            "history_truncated": history_truncated,
+            "history_sampling": "sample_average_and_peak; UTC hourly rollups and bounded raw observations"}

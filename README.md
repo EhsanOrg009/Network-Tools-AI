@@ -4,6 +4,8 @@ NetworkTools-ai is an independent network monitoring and controlled AI diagnosis
 
 The monitoring foundation provides Metric Items, resource-specific Metric Series, typed UTC samples, reliable telemetry delivery, a bounded scheduler, persistent event/AI observability, and administrator-confirmed housekeeping that protects security evidence. Advanced endpoint monitoring adds native CPU, memory/swap, filesystem, disk I/O, interface and allowlisted service telemetry through the same engine. Open an agent in the dashboard and select **عملکرد** for current measurements, resource history and collection health.
 
+See the [Endpoint Intelligence guide](docs/endpoint-intelligence.md) for rollups, anomaly recovery, per-Agent AI reports and recommendation approval.
+
 See the [English monitoring architecture and operating contract](docs/monitoring-foundation.md), its [Persian version](docs/monitoring-foundation.fa.md), and the [Persian project guide](README.fa.md).
 
 The [advanced endpoint operating contract and metric catalog](docs/endpoint-monitoring.md) and [Persian counterpart](docs/endpoint-monitoring.fa.md) describe implemented collectors, conditional Windows support, API access and dashboard operation. The [pre-implementation audit](docs/endpoint-monitoring-audit.fa.md) records the preserved local baseline.

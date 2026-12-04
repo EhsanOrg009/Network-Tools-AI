@@ -206,7 +206,7 @@ def transition(store, iid, status, expected, actor, reason):
     from .gate import evaluate
 
     with store.db.transaction():
-        row = store.sql.execute("SELECT state_version FROM incidents WHERE id=?", (iid,)).fetchone()
+        row = store.sql.execute("SELECT state_version,rule_id FROM incidents WHERE id=?", (iid,)).fetchone()
         if not row:
             raise KeyError(iid)
         if row[0] != expected:
@@ -219,7 +219,7 @@ def transition(store, iid, status, expected, actor, reason):
             target=str(iid),
             detail={"status": status, "reason": reason, "previous_version": expected},
         )
-        if status != "ACKNOWLEDGED" and store.mode() != "disabled":
+        if row["rule_id"] != "endpoint-telemetry" and status != "ACKNOWLEDGED" and store.mode() != "disabled":
             evaluate(
                 store,
                 store.subject(iid),

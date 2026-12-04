@@ -690,6 +690,22 @@ class Database:
         with self._lock:
             self._conn.close()
 
+    @contextmanager
+    def read_connection(self):
+        """A short WAL snapshot for bounded analytical reads."""
+        if str(self.path) == ":memory:":
+            with self._lock:
+                yield self._conn
+            return
+        connection = sqlite3.connect(self.path, timeout=2)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            yield connection
+        finally:
+            connection.close()
+
     # -- meta ---------------------------------------------------------------
 
     def get_meta(self, key: str) -> str | None:
@@ -1579,10 +1595,17 @@ class Database:
         hostname: str | None = None,
         platform: str | None = None,
         capabilities: list[str] | None = None,
+        stale_after: int | None = None,
     ) -> bool:
         now = _now_iso()
         now_epoch = datetime.now(timezone.utc).timestamp()
-        with self._lock:
+        with self.transaction():
+            if stale_after is not None:
+                self._conn.execute("""INSERT OR IGNORE INTO endpoint_heartbeat_gaps
+                    SELECT id,last_heartbeat_epoch,last_heartbeat_epoch+?,?
+                    FROM endpoint_agents WHERE id=? AND status='active'
+                      AND last_heartbeat_epoch>0 AND last_heartbeat_epoch<?""",
+                    (stale_after, now_epoch, agent_id, now_epoch - stale_after))
             cur = self._conn.execute(
                 """
                 UPDATE endpoint_agents SET
@@ -1596,6 +1619,7 @@ class Database:
                     platform = COALESCE(?, platform),
                     capabilities_json = COALESCE(?, capabilities_json)
                 WHERE id = ? AND status != 'revoked'
+                  AND (last_heartbeat_epoch IS NULL OR last_heartbeat_epoch <= ?)
                 """,
                 (
                     now, now_epoch,
@@ -1603,11 +1627,13 @@ class Database:
                     heartbeat_interval, agent_version, hostname, platform,
                     json.dumps([c for c in capabilities if isinstance(c, str)][:20],
                                ensure_ascii=False) if capabilities is not None else None,
-                    agent_id,
+                    agent_id, now_epoch,
                 ),
             )
-            self._commit()
-        return cur.rowcount > 0
+            # A concurrent heartbeat can already have recorded a newer time.
+            return bool(cur.rowcount) or self._conn.execute(
+                "SELECT 1 FROM endpoint_agents WHERE id=? AND status!='revoked'", (agent_id,)
+            ).fetchone() is not None
 
     def revoke_agent(self, agent_id: str, notes: str | None = None) -> bool:
         with self._lock:
@@ -3751,12 +3777,15 @@ class Database:
         return self._action_row_to_dict(row) if row else None
 
     def list_ai_actions(
-        self, *, status: str | None = None, limit: int = 100, offset: int = 0,
+        self, *, status: str | None = None, limit: int = 100, offset: int = 0, kind: str | None = None,
     ) -> list[dict[str, Any]]:
         where, params = [], []
         if status:
             where.append("status = ?")
             params.append(status)
+        if kind:
+            where.append("kind = ?")
+            params.append(kind)
         cond = ("WHERE " + " AND ".join(where)) if where else ""
         with self._lock:
             rows = self._conn.execute(
@@ -3909,7 +3938,7 @@ class Database:
                 SELECT ts, epoch, interface, rx_bytes, tx_bytes, rx_rate, tx_rate,
                        active_connections, connections_json
                 FROM agent_traffic_samples WHERE agent_id = ?
-                ORDER BY epoch DESC LIMIT 1
+                ORDER BY epoch DESC, connections_json IS NULL, id ASC LIMIT 1
                 """,
                 (agent_id,),
             ).fetchone()
@@ -4599,8 +4628,10 @@ class Database:
 
             if keep_metric_samples_days is not None and keep_metric_samples_days > 0:
                 cutoff = now_epoch - keep_metric_samples_days * 86400
+                from netagent.services.endpoint_history import METRIC_PURGE_ELIGIBILITY
+
                 counts["eligible_metric_samples"] = int(self._conn.execute(
-                    "SELECT COUNT(*) FROM metric_samples WHERE ts_epoch < ?", (cutoff,)
+                    f"SELECT COUNT(*) FROM metric_samples WHERE ts_epoch < ? AND ({METRIC_PURGE_ELIGIBILITY})", (cutoff,)
                 ).fetchone()[0])
 
             if keep_background_jobs_days is not None and keep_background_jobs_days > 0:
@@ -4661,8 +4692,10 @@ class Database:
         if keep_days <= 0:
             return 0
         cutoff = (now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp()) - keep_days * 86400
+        from netagent.services.endpoint_history import METRIC_PURGE_ELIGIBILITY
+
         return self._purge_retention_batch(
-            "metric_samples", "ts_epoch < ?", (cutoff,), batch_size, max_batches, order="ts_epoch, id",
+            "metric_samples", f"ts_epoch < ? AND ({METRIC_PURGE_ELIGIBILITY})", (cutoff,), batch_size, max_batches, order="ts_epoch, id",
         )
 
     def purge_finished_background_jobs(self, keep_days: int, batch_size: int = 500, *, max_batches: int = 1,

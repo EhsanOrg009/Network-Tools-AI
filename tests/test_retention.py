@@ -9,6 +9,13 @@ from netagent.services.retention import RetentionManager, RetentionPolicy
 from tests.conftest import register_test_agent
 
 
+def summarize(db):
+    from netagent.config import Settings
+    from netagent.services.endpoint_history import materialize
+
+    materialize(db, Settings(_env_file=None), time.time())
+
+
 def old_metrics(database, count=20):
     from netagent.services.metric_store import MetricSampleInput, SqliteMetricStore
     register_test_agent(database, "retention_registered")
@@ -18,6 +25,7 @@ def old_metrics(database, count=20):
         value=index, ts_epoch=time.time() - 90 * 86400 + index,
     ) for index in range(count)])
     assert result.stored == count and not result.errors
+    summarize(database)
     return store
 
 
@@ -89,6 +97,8 @@ def test_bounded_batch_deletion_of_metric_samples(tmp_path):
     before = len(store.query_samples(agent_id="agt_ret", limit=1000))
     assert before == 20
 
+    assert db.purge_metric_samples(keep_days=30, batch_size=5) == 0
+    summarize(db)
     deleted = db.purge_metric_samples(keep_days=30, batch_size=5)
     assert deleted == 5
 

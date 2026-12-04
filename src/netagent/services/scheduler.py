@@ -472,7 +472,7 @@ class MonitoringScheduler:
     # -- Background loop lifecycle ---------------------------------------------
 
     def _loop(self) -> None:
-        next_endpoint_sweep = next_schedules = 0.0
+        next_endpoint_sweep = next_schedules = next_metrics = 0.0
         while not self._stop.is_set():
             if time.monotonic() >= next_endpoint_sweep:
                 try:
@@ -491,7 +491,17 @@ class MonitoringScheduler:
                 except Exception:
                     log.exception("unexpected scheduler error in background loop")
                 next_schedules = time.monotonic() + self.settings.monitoring_scheduler_poll_seconds
-            deadline = next_endpoint_sweep
+            if time.monotonic() >= next_metrics:
+                try:
+                    from netagent.services.endpoint_history import housekeeping, materialize
+                    now = self.time_fn()
+                    processed = materialize(self.db, self.settings, now)
+                    housekeeping(self.db, self.settings, now)
+                except Exception:
+                    log.exception("endpoint intelligence batch failed")
+                    processed = 0
+                next_metrics = time.monotonic() + (0.25 if processed >= self.settings.endpoint_history_batch else 5)
+            deadline = min(next_endpoint_sweep, next_metrics)
             if self.settings.monitoring_scheduler_enabled:
                 deadline = min(deadline, next_schedules)
             self._stop.wait(max(0, deadline - time.monotonic()))

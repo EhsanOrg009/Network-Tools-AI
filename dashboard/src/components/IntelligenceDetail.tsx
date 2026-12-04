@@ -1,6 +1,8 @@
 import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../lib/api";
+import { endpointReportRoute } from "../lib/endpointIntelligence";
+import { AnomalyList } from "./EndpointAnalysis";
 import { faNum } from "../lib/format";
 import { base, failure, label, requestKey, route, stamp, useIntelRead } from "../lib/intelligence";
 import type { Analysis, Decision, Detail, Diagnosis, Member, Page, Related, Transition } from "../lib/intelligence";
@@ -101,13 +103,17 @@ export default function SubjectDetail({ id }: { id: string }) {
         <button className="btn sm" key={f} onClick={()=>show(data.evidence[f])}>{["نخستین شاهد","شدیدترین شاهد","جدیدترین شاهد"][i]} #{faNum(data.evidence[f])}</button>)}</div>
       <details><summary>نمونه‌های نماینده ({faNum(data.evidence.samples.length)})</summary>
         {data.evidence.samples.map(m=><article key={m.alert_id}><History row={m} show={show}/></article>)}</details></Card>
-    <Card title="تحلیل و تصمیم پذیرش">
+    {data.endpoint && <Card title="ناهنجاری‌های عامل">
+      <AnomalyList items={data.endpoint.anomalies} />
+      <Link to={endpointReportRoute(data.endpoint.agent_id)}>تحلیل سلامت و تاریخچهٔ عامل</Link>
+    </Card>}
+    {!data.endpoint && <Card title="تحلیل و تصمیم پذیرش">
       {data.last_decision && <Gate decision={data.last_decision}/>}
       {data.latest_analysis?.result ? <details><summary>آخرین تحلیل · {data.latest_analysis.model} · {stamp(data.latest_analysis.completed_at)}</summary>
         <Report result={data.latest_analysis.result} show={show}/></details> : <p className="muted small">تحلیل تکمیل‌شده‌ای ثبت نشده است.</p>}
       <div className="intel-actions"><button className="btn sm" disabled={busy} onClick={()=>operate("manual")}>درخواست تحلیل</button>
       <button className="btn sm" disabled={busy} onClick={()=>operate("investigation")}>ثبت بررسی هوشمند</button></div>
-    </Card>
+    </Card>}
     {data.kind==="INCIDENT" && <Card title="مدیریت رخداد"><form className="intel-actions" onSubmit={e=>{e.preventDefault(); void operate("state");}}>
       <label>وضعیت جدید<select value={target} onChange={e=>setTarget(e.target.value)}><option value="">انتخاب کنید</option>
         {(actions[data.status]||[]).map(v=><option value={v} key={v}>{label(v)}</option>)}</select></label>

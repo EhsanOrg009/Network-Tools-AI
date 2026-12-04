@@ -87,6 +87,9 @@ export interface AgentPerformanceBundle {
   memory: { history: HistoryPoint[] };
   filesystems: FilesystemMetrics[];
   disks: DiskMetrics[];
+  filesystem_history?: HistoryPoint[];
+  filesystem_history_name?: string | null;
+  history_truncated?: boolean;
   disk_history: HistoryPoint[];
   disk_history_resource: string | null;
   interfaces: InterfaceMetrics[];
@@ -202,5 +205,9 @@ export function validPerformance(value: unknown, agentId: string, hours: number,
     resources(value.interfaces, true) && Array.isArray(value.interfaces) && value.interfaces.every((row) =>
       strings(row.ipv4) && strings(row.ipv6) && (row.mac == null || typeof row.mac === "string") &&
       (row.classification == null || typeof row.classification === "string")) &&
-    strings(value.configured_services) && Array.isArray(value.disk_history) && Array.isArray(value.interface_history);
+    strings(value.configured_services) &&
+    (value.filesystem_history === undefined || Array.isArray(value.filesystem_history)) &&
+    (value.filesystem_history_name == null || typeof value.filesystem_history_name === "string") &&
+    (value.history_truncated === undefined || typeof value.history_truncated === "boolean") &&
+    Array.isArray(value.disk_history) && Array.isArray(value.interface_history);
 }

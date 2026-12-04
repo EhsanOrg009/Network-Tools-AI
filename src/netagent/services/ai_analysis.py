@@ -267,6 +267,7 @@ class AlertAnalysisWorker:
         self._batch_consecutive_failures = 0
         self._next_probe = 0.0
         self._intel_turn = True
+        self._endpoint_turn = True
 
     # -- queue maintenance ------------------------------------------------------
 
@@ -502,6 +503,14 @@ class AlertAnalysisWorker:
                                      max_attempts=self.settings.ai_analysis_max_attempts)
 
     def process_one(self) -> bool:
+        from netagent.services.endpoint_analysis import process_one as process_endpoint
+
+        self._endpoint_turn = not self._endpoint_turn
+        if self._endpoint_turn:
+            return self._process_security() or process_endpoint(self.db, self.settings, self.llm)
+        return process_endpoint(self.db, self.settings, self.llm) or self._process_security()
+
+    def _process_security(self) -> bool:
         """Claim one batch (coherent group) and analyze it. Returns True when
         work was done. Single-item groups use the exact single-alert path;
         larger groups share one model request but keep per-alert results.

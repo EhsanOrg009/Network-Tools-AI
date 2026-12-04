@@ -186,6 +186,16 @@ def detail(store, sid):
                     (other["rule_id"], other["version"]),
                 ).fetchone()[0]
             )
+        endpoint = store.sql.execute(
+            "SELECT agent_id,family FROM endpoint_incidents WHERE incident_id=?", (sid,)
+        ).fetchone()
+        if endpoint:
+            from netagent.services.endpoint_anomalies import findings
+
+            other["endpoint"] = dict(endpoint)
+            other["endpoint"]["anomalies"] = findings(
+                store.sql, endpoint["agent_id"], 0, 1e18, store.policy().max_samples, incident_id=sid,
+            )
         evidence = snapshot(store, sid, store.policy().max_samples)
         job = store.sql.execute(
             "SELECT id,result,model,completed_at FROM intel_analyses WHERE subject_id=? "

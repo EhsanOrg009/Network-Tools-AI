@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 import { api } from "./api";
 import { fmtDateTime } from "./format";
 import { usePolling } from "./polling";
+import type { Anomaly } from "./endpointIntelligence";
 
 export const base = "/api/admin/v1/intelligence";
 export const route = "/dashboard/intelligence";
@@ -43,6 +44,7 @@ export interface Analysis {
 export interface Related { id: number; title?: string; signature?: string; reason: string; added_at: number; alert_id: number }
 export interface Transition { id: number; status: string; reason: string; actor: string; at: number; alert_id: number | null }
 export interface Detail extends Subject {
+  endpoint?: { agent_id: string; family: string; anomalies: Anomaly[] };
   rule?: {rule_id: string; version: number; kind: string; minimum: number; window_seconds: number}; description?: string;
   policy_id?: string; policy_version?: number; state_version?: number; reopen_count?: number; distinct_pairs?: number; escalations?: number; scope?: string;
   window_start?: number; window_end?: number; timely?: number; last_decision: Decision | null;
@@ -59,6 +61,7 @@ const words: Record<string, string> = {
   unchanged: "شواهد تکراری", cooldown: "وقفهٔ تحلیل", admitted: "پذیرفته شد", would_admit: "پذیرش فرضی",
   automatic_off: "تحلیل خودکار خاموش", late_evidence: "شاهد دیررس یا زمان نامطمئن", below_severity: "زیر حد اولویت",
   insufficient_identity: "هویت ناکافی", queue_full: "ظرفیت صف پر است", recovery: "بازیابی",
+  sustained_endpoint_evidence: "شواهد پایدار عامل", metric_recovered: "بازیابی اندازه‌گیری‌شده", metric_recurrence: "تکرار ناهنجاری",
   closure: "بسته‌شدن", reopened: "بازگشایی", manual: "درخواست مدیر", investigation: "بررسی مدیر",
   repeated_signature: "تکرار امضای واجد شرط", distinct_signatures: "امضاهای متفاوت میان همان دو میزبان",
   ordered_signatures: "توالی امضاهای پیکربندی‌شده", distinct_escalated_groups: "تشدید چند گروه مستقل",

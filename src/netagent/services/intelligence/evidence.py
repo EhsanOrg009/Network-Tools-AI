@@ -150,10 +150,11 @@ def snapshot(store, sid, limit):
         ).fetchone()
 
         def witness(order):
-            return sql.execute(
+            row = sql.execute(
                 f"SELECT alert_id FROM incident_observations WHERE incident_id=? ORDER BY {order} LIMIT 1",
                 (sid,),
-            ).fetchone()[0]
+            ).fetchone()
+            return row[0] if row else None
 
         first = witness("observed,alert_id")
         latest = witness("observed DESC,alert_id DESC")
@@ -161,7 +162,8 @@ def snapshot(store, sid, limit):
             "SELECT alert_id FROM incident_observations WHERE incident_id=? AND severity IS ? "
             "ORDER BY observed,alert_id LIMIT 1",
             (sid, sub["severity"]),
-        ).fetchone()[0]
+        ).fetchone()
+        peak = peak[0] if peak else None
         definition = sql.execute(
             "SELECT definition FROM correlation_rules WHERE rule_id=? AND version=?",
             (row["rule_id"], row["version"]),
@@ -179,8 +181,15 @@ def snapshot(store, sid, limit):
             peak_alert=peak,
         )
         ids = [peak, first, latest, *(g["alert_id"] for g in groups)]
+        base["metrics"] = [MetricReference(
+            sample_id=entry["sample_peak"], agent_id=entry["agent_id"], observed=entry["peak_at"],
+            resource_key=(entry["metric_key"] + " " + entry["resource_name"]).strip()[:240],
+            binding_evidence="Authenticated Agent metric series",
+        ) for entry in sql.execute("""SELECT a.agent_id,a.sample_peak,a.peak_at,m.metric_key,m.resource_name
+            FROM endpoint_anomalies a JOIN metric_series m ON m.id=a.series_id
+            WHERE a.incident_id=? ORDER BY a.last_at DESC,a.id DESC LIMIT ?""", (sid, limit))]
     samples = []
-    for aid in list(dict.fromkeys(ids))[:limit]:
+    for aid in list(dict.fromkeys(aid for aid in ids if aid is not None))[:limit]:
         # Deliberately omit raw_json, arbitrary metadata, URLs, application payload and credentials.
         row = sql.execute(
             """SELECT a.id AS alert_id,a.event_id,m.observed,a.signature_id,a.signature,a.category,

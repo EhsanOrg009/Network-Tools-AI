@@ -5,7 +5,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import type { AgentSummary, InventoryData, TaskRow, AuditRow } from "../lib/types";
 import { faNum, fmtAgo, fmtDateTime, fmtSeconds } from "../lib/format";
@@ -14,6 +14,7 @@ import { IconAgents, IconHeartbeat } from "../components/icons";
 import { useToast } from "../components/toast";
 import RemoteConsole from "../components/RemoteConsole";
 import TrafficMonitor from "../components/TrafficMonitor";
+import EndpointAnalysis from "../components/EndpointAnalysis";
 import ScreenCapture from "../components/ScreenCapture";
 import EndpointPerformance from "../components/EndpointPerformance";
 import { usePolling } from "../lib/polling";
@@ -40,15 +41,21 @@ export default function AgentDetailPage() {
   const { agentId = "" } = useParams();
   // A different endpoint must never inherit a pending decision, target or
   // console from the previous endpoint's workspace.
-  return <AgentWorkspace key={agentId} agentId={agentId} />;
+  const [query] = useSearchParams();
+  const analysis = query.get("analysis");
+  const openAnalysis = query.get("tab") === "analysis";
+  return <AgentWorkspace key={JSON.stringify([agentId, openAnalysis, analysis])} agentId={agentId}
+    openAnalysis={openAnalysis} initialAnalysis={analysis} />;
 }
 
-function AgentWorkspace({ agentId }: { agentId: string }) {
+function AgentWorkspace({ agentId, openAnalysis, initialAnalysis }: {
+  agentId: string; openAnalysis: boolean; initialAnalysis: string | null;
+}) {
   const [bundle, setBundle] = useState<AgentBundle | null>(null);
   const [tasks, setTasks] = useState<TaskRow[] | null>(null);
   const [audit, setAudit] = useState<AuditRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [tab, setTab] = useState<"system" | "performance" | "network" | "activity" | "diagnostics" | "console" | "traffic" | "manage">("system");
+  const [tab, setTab] = useState<"system" | "performance" | "network" | "activity" | "diagnostics" | "console" | "traffic" | "manage" | "analysis">(openAnalysis ? "analysis" : "system");
   const [refreshKey, setRefresh] = useState(0);
   const [revokeOpen, setRevokeOpen] = useState(false);
   const [busyTask, setBusyTask] = useState<string | null>(null);
@@ -169,7 +176,7 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
       {/* tabs */}
       <div className="tabs">
         {([
-          ["system", "سیستم"], ["performance", "عملکرد"], ["network", "شبکه"], ["activity", "فعالیت‌ها"],
+          ["system", "سیستم"], ["performance", "عملکرد"], ["analysis", "تحلیل سلامت"], ["network", "شبکه"], ["activity", "فعالیت‌ها"],
           ["diagnostics", "عیب‌یابی"], ["traffic", "ترافیک"], ["console", "کنسول پایتون"], ["manage", "مدیریت"],
         ] as const).map(([k, label]) => (
           <button key={k} className={`tab${tab === k ? " active" : ""}`} aria-pressed={tab === k} onClick={() => setTab(k)}>
@@ -344,6 +351,7 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
       )}
 
       {tab === "traffic" && <TrafficMonitor agentId={agentId} />}
+      {tab === "analysis" && <EndpointAnalysis agentId={agentId} status={a.status} initialAnalysis={initialAnalysis} />}
 
       {tab === "console" && (
         <RemoteConsole agentId={a.id} agentLabel={a.hostname ?? ""} />

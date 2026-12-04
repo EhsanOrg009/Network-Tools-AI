@@ -156,6 +156,19 @@ class Settings(BaseSettings):
     agent_monitored_services: str = ""
     agent_metric_max_series: int = Field(default=8192, ge=128, le=32768)
     agent_metric_max_resources: int = Field(default=1024, ge=16, le=4096)
+    endpoint_raw_days: int = Field(default=8, ge=0, le=365)
+    endpoint_rollup_days: int = Field(default=90, ge=30, le=730)
+    endpoint_history_batch: int = Field(default=512, ge=32, le=2000)
+    endpoint_anomalies_enabled: bool = True
+    endpoint_cpu_threshold: int = Field(default=85, ge=60, le=99)
+    endpoint_memory_threshold: int = Field(default=90, ge=60, le=99)
+    endpoint_swap_threshold: int = Field(default=80, ge=60, le=99)
+    endpoint_filesystem_threshold: int = Field(default=90, ge=60, le=99)
+    endpoint_anomaly_samples: int = Field(default=3, ge=2, le=10)
+    endpoint_incident_cooldown_seconds: int = Field(default=1800, ge=0, le=86400)
+    endpoint_auto_analysis_enabled: bool = False
+    endpoint_analysis_context_tokens: int = Field(default=16000, ge=2048, le=65536)
+    endpoint_analysis_max_pending: int = Field(default=16, ge=1, le=64)
 
     @field_validator("agent_monitored_services")
     @classmethod

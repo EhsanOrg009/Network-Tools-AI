@@ -6,6 +6,7 @@ import {
 } from "../lib/monitoring";
 import { CHART_COLORS, TrendChart } from "./charts";
 import { Skeleton } from "./ui";
+import "../styles/performance.css";
 
 export function CollectionBadge({ state }: { state?: string }) {
   const tone = state === "available" || state === "fresh" ? "ok" :

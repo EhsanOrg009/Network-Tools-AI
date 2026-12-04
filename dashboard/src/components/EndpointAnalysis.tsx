@@ -8,6 +8,7 @@ import { faNum } from "../lib/format";
 import { label, requestKey, route, stamp } from "../lib/intelligence";
 import { usePolling } from "../lib/polling";
 import { Card, EmptyState, ErrorState, SkeletonRows, StatusPill } from "./ui";
+import "../styles/performance.css";
 
 const windows = { "1": "یک ساعت اخیر", "24": "۲۴ ساعت اخیر", "168": "۷ روز اخیر", "720": "۳۰ روز اخیر", custom: "بازهٔ سفارشی" };
 const pageSize = 15;

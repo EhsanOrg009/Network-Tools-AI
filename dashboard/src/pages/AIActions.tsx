@@ -6,6 +6,7 @@ import { api, ApiError } from "../lib/api";
 import { usePolling } from "../lib/polling";
 import { faNum, fmtAgo } from "../lib/format";
 import { Card, EmptyState, ErrorState, SkeletonRows } from "../components/ui";
+import "../styles/performance.css";
 
 /* ---- types ------------------------------------------------------------- */
 

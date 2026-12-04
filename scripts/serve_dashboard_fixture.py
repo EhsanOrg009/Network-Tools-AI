@@ -6,9 +6,11 @@ operator's database, credentials, EVE file, or Ollama generation endpoint.
 import json
 import os
 import secrets
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 import tempfile
 
 state = Path(tempfile.mkdtemp(prefix="netagent-dashboard-qa-"))
@@ -28,10 +30,26 @@ from netagent.services.ai_analysis import AlertAnalysisWorker
 class FixtureLLM:
     model = "synthetic-browser-test"
 
+    def __init__(self):
+        self.endpoint_ready = threading.Event()
+        self.endpoint_ready.set()
+        self.fail_endpoint = False
+
     def connection_status(self):
         return {"ok": True, "detail": "synthetic_fixture"}
 
     def chat(self, messages, **kwargs):
+        if messages[0]["content"].startswith("Assess the health of an endpoint"):
+            if not self.endpoint_ready.wait(15) or self.fail_endpoint:
+                return "{}"
+            evidence = json.loads(messages[-1]["content"])
+            start, end = evidence["requested_interval"]
+            metric = next(row for row in evidence["evidence"] if row["type"] == "metric" and row["summary"]["count"])
+            return json.dumps({"health": "warning", "summary": "QA endpoint evidence reviewed.", "correlations": [],
+                "recommendations": [], "findings": [{"title": "QA resource finding", "category": "data_quality",
+                    "kind": "observation", "severity": "info", "description": "Collected fixture metrics are available.",
+                    "evidence": [metric["ref"]], "start": start, "end": end, "confidence": "high",
+                    "possible_causes": [], "next_steps": [], "needs_more_data": False}]})
         if "defensive monitoring analyst" in messages[0]["content"]:
             evidence = json.loads(messages[-1]["content"])["evidence"]
             return json.dumps({"summary": "شواهد آزمایشی رخداد بررسی شد.", "observed_facts": ["ثبت امضا روی حسگر آزمایشی"],
@@ -47,7 +65,7 @@ class FixtureLLM:
 
 token = secrets.token_urlsafe(32)
 settings = Settings(_env_file=None, database_path=state / "fixture.sqlite3",
-                    task_signing_v2_key_path=state / "signing.key", admin_api_token=token,
+                    task_signing_v2_key_path=state / "signing.key", task_signing_key="synthetic-browser-qa-key", admin_api_token=token,
                     suricata_eve_path=state / "eve.json", llm_enabled=False, enable_monitor=False,
                     monitor_cidrs="192.0.2.0/24", llm_model=FixtureLLM.model,
                     ai_analysis_poll_seconds=1, task_signing_allow_legacy=False)
@@ -71,10 +89,16 @@ for i in range(1, 126):
 
 for i, platform in enumerate(["Windows", "Linux", "Linux", "macOS"], 1):
     aid = f"agt_qa_{i}"
+    agent_token = secrets.token_urlsafe(32)
+    capabilities = ["inventory_collection", "connectivity_diagnostic"]
+    if i == 2:
+        capabilities.extend(("screenshot", "task_signing_v2"))
+        (state / "agent-token").write_text(agent_token)
+        (state / "agent-token").chmod(0o600)
     hostname = ["workstation-finance-01", "gateway-observability-01", "very-long-endpoint-hostname-in-network-operations.example.test", "design-station-04"][i - 1]
-    db.create_agent(agent_id=aid, token_hash=hash_secret(secrets.token_urlsafe(32)), hostname=hostname,
+    db.create_agent(agent_id=aid, token_hash=hash_secret(agent_token), hostname=hostname,
                     platform=platform, agent_version="qa-fixture", origin="browser-test", heartbeat_interval=30,
-                    capabilities=["inventory_collection", "connectivity_diagnostic"])
+                    capabilities=capabilities)
     db.agent_heartbeat(aid, claimed_ips=[f"192.0.2.{i + 10}"])
     db.store_inventory(aid, {"hostname": hostname, "os_name": platform, "os_version": "test", "arch": "x86_64",
                             "interfaces": [{"name": "eth0", "ipv4": [f"192.0.2.{i + 10}"], "ipv6": [], "mac": "02:00:00:00:00:01", "up": True, "prefixlen": 24}],
@@ -185,6 +209,35 @@ def prepare_performance():
     return {"ready": True}
 
 
+@app.post("/__qa__/endpoint/{action}", dependencies=[Depends(admin_access)])
+def endpoint_fixture(action: Literal["seed", "hold", "release", "fail", "disable", "enable"]):
+    if action == "seed":
+        prepare_performance()
+        model.endpoint_ready.set()
+        model.fail_endpoint = False
+        settings.allow_admin_screenshot = True
+        anchor = datetime.now(timezone.utc).timestamp() - 2
+        for index in range(6):
+            db.insert_traffic_samples("agt_qa_2", [{"interface": "eth0", "rx_bytes": index * 8192,
+                "tx_bytes": index * 4096, "connections": [
+                    {"local": "192.0.2.12:55000", "remote": "198.51.100.8:443", "state": "ESTAB"},
+                ]}], collected_epoch=anchor - (5 - index) * 30)
+        with db.transaction():
+            db._conn.execute("UPDATE agent_traffic_samples SET ts='09:02' WHERE agent_id=? AND epoch=?",
+                             ("agt_qa_2", anchor - 90))
+    elif action == "hold":
+        model.endpoint_ready.clear()
+    elif action == "release":
+        model.endpoint_ready.set()
+    elif action == "fail":
+        model.fail_endpoint = True
+    elif action == "disable":
+        app.state.ai_worker = None
+    elif action == "enable":
+        app.state.ai_worker = worker
+    return {"ready": True}
+
+
 @app.post("/__qa__/intelligence", dependencies=[Depends(admin_access)])
 def seed_intelligence():
     anchor = datetime.now(timezone.utc).isoformat()
@@ -214,7 +267,7 @@ def qa_event():
 
 (state / "token").write_text(token)
 (state / "token").chmod(0o600)
-Path("/tmp/netagent-dashboard-qa-state").write_text(str(state))
+Path(os.environ.get("DASHBOARD_QA_STATE_PATH", "/tmp/netagent-dashboard-qa-state")).write_text(str(state))
 
 if __name__ == "__main__":
     import uvicorn

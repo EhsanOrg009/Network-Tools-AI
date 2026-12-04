@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from netagent.agent.llm_client import LLMBusy
+from netagent.agent.llm_client import LLMBusy, LLMStructuredUnsupported, LLMTruncated
 from netagent.database import AnalysisQueueFull, Database
 from netagent.services import endpoint_analysis
 from netagent.services.endpoint_anomalies import findings
@@ -271,6 +271,51 @@ def test_analysis_retries_then_persists_or_rejects_invalid_references(db, settin
     assert endpoint_analysis.process_one(db, settings, Model(invalid=True))
     assert endpoint_analysis.get(db, agent, invalid)["status"] == "FAILED"
     assert len(db.list_ai_actions()) == 1
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_endpoint_worker_passes_configured_report_format(db, settings, monkeypatch, structured):
+    agent = register_test_agent(db, "structured")
+    now = time.time()
+    store_samples(db, agent, [metric(CPU, now - 60, 96)])
+    job_id = create_job(db, settings, agent, now)
+    settings.llm_structured_outputs = structured
+    requests = []
+
+    def chat(llm, messages, *, trace, max_tokens, response_format):
+        requests.append(response_format)
+        return llm.chat(messages)
+
+    monkeypatch.setattr(endpoint_analysis, "traced_chat", chat)
+    assert endpoint_analysis.process_one(db, settings, Model())
+    assert len(requests) == 1
+    if structured:
+        schema = requests[0]["json_schema"]
+        assert schema["strict"] and schema["name"] == "endpoint_health"
+        assert set(schema["schema"]["required"]) == {"health", "summary", "findings", "correlations", "recommendations"}
+    else:
+        assert requests[0] is None
+    assert endpoint_analysis.get(db, agent, job_id)["status"] == "COMPLETED"
+
+
+@pytest.mark.parametrize(("exception", "message"), [
+    (LLMTruncated, "سقف توکن خروجی"),
+    (LLMStructuredUnsupported, "قالب ساختارمند"),
+])
+def test_endpoint_worker_explains_provider_output_failures(db, settings, exception, message):
+    agent = register_test_agent(db, "provider-error")
+    now = time.time()
+    store_samples(db, agent, [metric(CPU, now - 60, 96)])
+    job_id = create_job(db, settings, agent, now)
+
+    class Provider(Model):
+        def chat(self, messages):
+            raise exception("synthetic provider failure")
+
+    assert endpoint_analysis.process_one(db, settings, Provider())
+    job = endpoint_analysis.get(db, agent, job_id)
+    assert job["status"] == "FAILED" and message in job["error"] and job["report"] is None
+    assert db.list_ai_actions(kind="endpoint_recommendation") == []
 
 
 def test_expired_claim_reassigns_before_dispatch_and_fences_stale_completion(db, settings):

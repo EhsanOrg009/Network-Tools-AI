@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from netagent.agent.llm_client import LLMBusy, LLMTimeout, LLMUnavailable
+from netagent.agent.llm_client import LLMBusy, LLMStructuredUnsupported, LLMTimeout, LLMTruncated, LLMUnavailable
 from netagent.config import Settings
 from netagent.database import AnalysisQueueFull, Database
 from netagent.services.agents import agent_public_view
@@ -73,6 +73,11 @@ class HealthReport(Structured):
     findings: list[Finding] = Field(max_length=8)
     correlations: list[Correlation] = Field(max_length=5)
     recommendations: list[Recommendation] = Field(max_length=6)
+
+
+HEALTH_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {
+    "name": "endpoint_health", "strict": True, "schema": HealthReport.model_json_schema(),
+}}
 
 
 def _check_capacity(sql, settings: Settings) -> None:
@@ -237,7 +242,8 @@ def _dispatch(db: Database, settings: Settings, llm, job: dict, messages, snapsh
                           refs=[{"type": "endpoint_analysis", "id": job["id"]}], prompt_version=PROMPT_VERSION,
                           context_summary=f"{len(snapshot['evidence'])} endpoint evidence records")
     try:
-        output = traced_chat(llm, messages, trace=trace, max_tokens=_output_tokens(settings))
+        output = traced_chat(llm, messages, trace=trace, max_tokens=_output_tokens(settings),
+                             response_format=HEALTH_RESPONSE_FORMAT if settings.llm_structured_outputs else None)
         report = validate_report(output, snapshot, job)
         # Healthy requires more than a lone counter, inventory or a quiet alert stream.
         available = {row["key"] for row in snapshot["evidence"]
@@ -298,8 +304,13 @@ def process_one(db: Database, settings: Settings, llm) -> bool:
     except (LLMUnavailable, ValidationError, ValueError) as exc:
         transient = isinstance(exc, (LLMBusy, LLMTimeout)) or type(exc) is LLMUnavailable
         retry = transient and job["attempts"] < MAX_ATTEMPTS
-        error = ("Model busy or temporarily unavailable" if transient else
-                 "Model report or configured evidence context did not satisfy analysis limits")
+        if isinstance(exc, LLMTruncated):
+            error = "پاسخ مدل پیش از کامل‌شدن گزارش به سقف توکن خروجی رسید."
+        elif isinstance(exc, LLMStructuredUnsupported):
+            error = "سرویس مدل از قالب ساختارمند پیکربندی‌شده پشتیبانی نمی‌کند."
+        else:
+            error = ("Model busy or temporarily unavailable" if transient else
+                     "Model report or configured evidence context did not satisfy analysis limits")
         _save(db, job, status="PENDING" if retry else "FAILED", error=error, claim=None, lease_until=None,
               completed_at=None if retry else time.time(),
               next_attempt=time.time() + max(10, settings.llm_timeout_cooldown_seconds) * job["attempts"])

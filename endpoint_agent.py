@@ -46,6 +46,7 @@ import os
 import platform
 import random
 import re
+import signal
 import secrets
 import shutil
 import signal
@@ -2980,39 +2981,235 @@ def run_connectivity_diagnostic(params: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def run_admin_script(params: dict, timeout_seconds: int) -> dict:
-    """Run the signed admin script in an isolated subprocess (never shell).
+ADMIN_SCRIPT_STREAM_BYTES = 64 * 1024
+ADMIN_SCRIPT_TOTAL_BYTES = 128 * 1024
+ADMIN_SCRIPT_MAX_BYTES = 1024 * 1024
+ADMIN_SCRIPT_READ_BYTES = 4096
 
-    Executed with the agent's service-account privileges; no elevation.
-    """
+
+class _WindowsScriptJob:
+    """Assign the interpreter before delivering any signed script bytes."""
+
+    def __init__(self):
+        from ctypes import wintypes as win
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", win.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", win.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", win.DWORD),
+                ("SchedulingClass", win.DWORD),
+            ]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimits),
+                ("IoInfo", ctypes.c_uint64 * 6),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        create = _windows_function("kernel32", "CreateJobObjectW", [ctypes.c_void_p, win.LPCWSTR], win.HANDLE)
+        configure = _windows_function("kernel32", "SetInformationJobObject",
+                                      [win.HANDLE, ctypes.c_int, ctypes.c_void_p, win.DWORD], win.BOOL)
+        self._close = _windows_function("kernel32", "CloseHandle", [win.HANDLE], win.BOOL)
+        self._open_process = _windows_function("kernel32", "OpenProcess",
+                                               [win.DWORD, win.BOOL, win.DWORD], win.HANDLE)
+        self._assign = _windows_function("kernel32", "AssignProcessToJobObject", [win.HANDLE, win.HANDLE], win.BOOL)
+        self.handle = create(None, None)
+        if not self.handle:
+            raise ctypes.WinError()
+        limits = ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not configure(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            error = ctypes.WinError()
+            self.close()
+            raise error
+
+    def assign(self, pid: int) -> None:
+        process = self._open_process(0x0101, False, pid)  # SET_QUOTA | TERMINATE
+        if not process:
+            raise ctypes.WinError()
+        try:
+            if not self._assign(self.handle, process):
+                raise ctypes.WinError()
+        finally:
+            self._close(process)
+
+    def close(self) -> None:
+        if self.handle:
+            self._close(self.handle)
+            self.handle = None
+
+
+def _script_pipe_reader():
+    """Return a nonblocking read: None for idle, empty bytes for EOF."""
+    if not IS_WINDOWS:
+        def read(stream, size):
+            try:
+                return os.read(stream.fileno(), size)
+            except BlockingIOError:
+                return None
+        return read
+
+    import msvcrt
+    from ctypes import wintypes as win
+
+    peek = _windows_function("kernel32", "PeekNamedPipe",
+                             [win.HANDLE, ctypes.c_void_p, win.DWORD, ctypes.c_void_p,
+                              ctypes.POINTER(win.DWORD), ctypes.c_void_p], win.BOOL)
+
+    def read(stream, size):
+        available = win.DWORD()
+        if not peek(msvcrt.get_osfhandle(stream.fileno()), None, 0, None, ctypes.byref(available), None):
+            error = ctypes.WinError()
+            if error.winerror in (109, 232):  # broken / closing pipe
+                return b""
+            raise error
+        return os.read(stream.fileno(), min(size, available.value)) if available.value else None
+
+    return read
+
+
+def _stop_script_tree(process, job) -> None:
+    if job is not None:
+        job.close()
+        # Also handles failure to assign the newly spawned process.
+        process.kill()
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _capture_script(code: bytes, deadline: float, limits: tuple[int, int], total_limit: int):
+    job = _WindowsScriptJob() if IS_WINDOWS else None
+    process = writer = None
+    output = (bytearray(), bytearray())
+    truncated = [False, False]
+    input_errors = []
+
+    def write_script():
+        try:
+            with process.stdin:
+                remaining = memoryview(code)
+                while remaining:
+                    remaining = remaining[process.stdin.write(remaining):]
+        except BrokenPipeError:
+            pass
+        except OSError as exc:
+            input_errors.append(exc)
+
+    try:
+        process = subprocess.Popen([sys.executable, "-I", "-"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+                                   start_new_session=not IS_WINDOWS)
+        if job is not None:
+            job.assign(process.pid)
+        pipes = {0: process.stdout, 1: process.stderr}
+        if not IS_WINDOWS:
+            for pipe in pipes.values():
+                os.set_blocking(pipe.fileno(), False)
+        read = _script_pipe_reader()
+        writer = threading.Thread(target=write_script, name="admin-script-input")
+        writer.start()
+        used, error = 0, None
+        exited = False
+        while pipes or not exited:
+            if time.monotonic() >= deadline:
+                error = "execution timeout"
+                break
+            if not exited and process.poll() is not None:
+                exited = True
+                _stop_script_tree(process, job)
+            progress = False
+            for index, pipe in tuple(pipes.items()):
+                room = min(limits[index] - len(output[index]), total_limit - used)
+                chunk = read(pipe, min(room + 1, ADMIN_SCRIPT_READ_BYTES))
+                if chunk is None:
+                    continue
+                progress = True
+                if not chunk:
+                    del pipes[index]
+                    continue
+                output[index].extend(memoryview(chunk)[:room])
+                used += min(room, len(chunk))
+                if len(chunk) > room:
+                    truncated[index] = True
+                    error = "output limit exceeded"
+                    break
+            if error:
+                break
+            if not progress and (pipes or not exited):
+                time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+    finally:
+        try:
+            if process is not None:
+                try:
+                    _stop_script_tree(process, job)
+                    process.wait(timeout=2)
+                finally:
+                    if writer is not None and writer.ident is not None:
+                        writer.join(timeout=2)
+                    else:
+                        process.stdin.close()
+                    process.stdout.close()
+                    process.stderr.close()
+        finally:
+            if job is not None:
+                job.close()
+    if input_errors and not error:
+        raise input_errors[0]
+    return process.returncode, output, truncated, error
+
+
+def run_admin_script(params: dict, timeout_seconds: int, *,
+                     stdout_limit: int = ADMIN_SCRIPT_STREAM_BYTES,
+                     stderr_limit: int = ADMIN_SCRIPT_STREAM_BYTES,
+                     total_limit: int = ADMIN_SCRIPT_TOTAL_BYTES) -> dict:
+    """Run an already authorized script as the agent's service account."""
     code = str(params.get("code") or "")
     if not code:
         return {"ok": False, "error": "empty script"}
+    limits = (stdout_limit, stderr_limit, total_limit)
+    if any(not 1 <= value <= ADMIN_SCRIPT_MAX_BYTES for value in limits):
+        raise ValueError("invalid administrative script output limit")
     started = time.monotonic()
     try:
-        proc = subprocess.run(  # noqa: S603 - fixed executable, code via stdin
-            [sys.executable, "-I", "-"],
-            input=code.encode("utf-8"),
-            capture_output=True,
-            timeout=max(5, int(timeout_seconds or 60)),
-        )
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "execution timeout",
-                "timed_out": True,
-                "duration_ms": round((time.monotonic() - started) * 1000, 1)}
-    except OSError as exc:
-        return {"ok": False, "error": f"spawn failed: {exc.__class__.__name__}"}
-    out = proc.stdout.decode("utf-8", "replace")
-    err = proc.stderr.decode("utf-8", "replace")
-    return {
-        "ok": proc.returncode == 0,
-        "exit_code": proc.returncode,
-        "stdout": out[:64 * 1024],
-        "stderr": err[:64 * 1024],
-        "stdout_truncated": len(out) > 64 * 1024,
-        "stderr_truncated": len(err) > 64 * 1024,
+        exit_code, output, truncated, error = _capture_script(
+            code.encode("utf-8"), started + max(5, int(timeout_seconds or 60)),
+            (stdout_limit, stderr_limit), total_limit)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": f"script process failed: {exc.__class__.__name__}"}
+    result = {
+        "ok": error is None and exit_code == 0,
+        "exit_code": exit_code,
+        "stdout": output[0].decode("utf-8", "replace"),
+        "stderr": output[1].decode("utf-8", "replace"),
+        "stdout_truncated": truncated[0],
+        "stderr_truncated": truncated[1],
         "duration_ms": round((time.monotonic() - started) * 1000, 1),
     }
+    if error:
+        result["error"] = error
+        result["timed_out"] = error == "execution timeout"
+        result["output_limit_exceeded"] = error == "output limit exceeded"
+    return result
+
+
+def _admin_output_limit(value: str) -> int:
+    size = int(value)
+    if not 1 <= size <= ADMIN_SCRIPT_MAX_BYTES:
+        raise argparse.ArgumentTypeError(f"limit must be 1..{ADMIN_SCRIPT_MAX_BYTES} bytes")
+    return size
 
 
 # ---------------------------------------------------------------------------
@@ -3434,6 +3631,9 @@ class EndpointAgent:
                                      monitored_services=restored_policy.get("monitored_services"), default_interval=self.metrics_interval)
         self.poll_interval = min(60.0, max(1.0, float(getattr(args, "poll_interval", 5.0) or 5.0)))
         self.allow_admin_exec = bool(getattr(args, "allow_admin_exec", False))
+        self.admin_stdout_limit = getattr(args, "admin_stdout_limit", ADMIN_SCRIPT_STREAM_BYTES)
+        self.admin_stderr_limit = getattr(args, "admin_stderr_limit", ADMIN_SCRIPT_STREAM_BYTES)
+        self.admin_output_limit = getattr(args, "admin_output_limit", ADMIN_SCRIPT_TOTAL_BYTES)
         self.allow_admin_console = bool(getattr(args, "allow_admin_console", False))
         self.allow_screenshot = bool(getattr(args, "allow_screenshot", False))
         self.allow_insecure_http = bool(getattr(args, "allow_insecure_http", False))
@@ -4172,7 +4372,8 @@ class EndpointAgent:
                 result = run_connectivity_diagnostic(params)
                 return result, bool(result.get("ok"))
             if ttype == "admin_python_script":
-                result = run_admin_script(params, timeout_seconds)
+                result = run_admin_script(params, timeout_seconds, stdout_limit=self.admin_stdout_limit,
+                                          stderr_limit=self.admin_stderr_limit, total_limit=self.admin_output_limit)
                 return result, bool(result.get("ok"))
             if ttype == "screen_capture":
                 limit = params.get("max_image_bytes")
@@ -4355,6 +4556,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--once", action="store_true", help="فقط یک دور اجرا کن")
     run.add_argument("--allow-admin-exec", action="store_true",
                      help="اجازه‌ی اجرای اسکریپت پایتون مدیریتی امضاشده (پیش‌فرض: خاموش)")
+    run.add_argument("--admin-stdout-limit", type=_admin_output_limit, default=ADMIN_SCRIPT_STREAM_BYTES,
+                     help="سقف بایت stdout اسکریپت مدیریتی (پیش‌فرض ۶۴ کیبی‌بایت)")
+    run.add_argument("--admin-stderr-limit", type=_admin_output_limit, default=ADMIN_SCRIPT_STREAM_BYTES,
+                     help="سقف بایت stderr اسکریپت مدیریتی (پیش‌فرض ۶۴ کیبی‌بایت)")
+    run.add_argument("--admin-output-limit", type=_admin_output_limit, default=ADMIN_SCRIPT_TOTAL_BYTES,
+                     help="سقف مجموع بایت خروجی اسکریپت مدیریتی (پیش‌فرض ۱۲۸ کیبی‌بایت)")
     run.add_argument("--allow-admin-console", action="store_true",
                      help="اجازه‌ی ترمینال پایتون تعاملی مدیریتی (پیش‌فرض: خاموش)")
     run.add_argument("--allow-insecure-http", action="store_true",

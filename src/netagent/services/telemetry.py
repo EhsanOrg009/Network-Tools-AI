@@ -69,7 +69,8 @@ def _metric_view(key, row, item, *, now, online, operating_system):
 def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settings: Settings, agent_id: str, *,
                                  hours: int = 24, now_epoch: float | None = None, points: int = 240,
                                  include_history: bool = True,
-                                 interface_resource: str | None = None, disk_resource: str | None = None) -> dict[str, Any] | None:
+                                 interface_resource: str | None = None, disk_resource: str | None = None,
+                                 traffic_only: bool = False) -> dict[str, Any] | None:
     agent = db.get_agent(agent_id)
     if agent is None:
         return None
@@ -84,7 +85,7 @@ def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settin
     family = str(agent.get("platform") or "").lower()
     operating_system = "windows" if "win" in family else ("linux" if "linux" in family else None)
     catalog = {item.key: item for item in metric_store.list_items()}
-    series = metric_store.query_series(agent_id=agent_id, limit=8193)
+    series = metric_store.query_series(agent_id=agent_id, resource_type="interface" if traffic_only else None, limit=8193)
     truncated = len(series) > 8192
     series = series[:8192]
     # Agent push identity has no host_ip; unrelated administrator host series
@@ -101,25 +102,6 @@ def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settin
 
     def view(key, row=None):
         return _metric_view(key, row, catalog.get(key), now=now, online=online, operating_system=operating_system)
-
-    host_rows = {row["metric_key"]: row for row in series if row["resource_type"] == "host" and not row["resource_name"]}
-    host_metrics = {key: view(key, host_rows.get(key)) for key, definition in ENDPOINT_ITEMS.items() if definition["resource_type"] == "host"}
-    uptime = inventory.get("uptime_seconds")
-    if host_metrics["system.uptime_seconds"]["raw_status"] == "never_collected" and isinstance(uptime, (int, float)) and not isinstance(uptime, bool) and math.isfinite(uptime) and uptime >= 0:
-        epoch = inventory.get("collected_at_epoch")
-        try:
-            epoch = float(epoch) if epoch is not None else datetime.fromisoformat(inventory_record["collected_at"]).timestamp()
-            if not math.isfinite(epoch):
-                raise ValueError("invalid inventory timestamp")
-        except (KeyError, TypeError, ValueError):
-            epoch = None
-        if epoch is not None:
-            metric = view("system.uptime_seconds", {"last_epoch": epoch, "last_success_epoch": epoch,
-                "last_value_numeric": uptime, "metadata": {"collection_status": "available", "source": "inventory"}})
-            metric["interval_seconds"] = settings.agent_inventory_interval_seconds
-            metric["stale"] = now-epoch > max(30, settings.agent_inventory_interval_seconds*3)
-            metric["status"] = "agent_offline" if not online else ("stale" if metric["stale"] else "available")
-            host_metrics["system.uptime_seconds"] = metric
 
     series_ids = {(row["metric_key"], row["resource_name"]): row["id"] for row in series}
     history_truncated = False
@@ -162,38 +144,10 @@ def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settin
         resources.sort(key=lambda row: (not row["resource_active"], row["stale"], row["name"], row["resource_id"]))
         return resources[:limit], len(resources) > limit
 
-    collector_rows = _series_map_by_resource(series, {"system.collector.status"})
-    collector_statuses = {}
-    for category in CATEGORIES:
-        row = collector_rows.get(category, {}).get("system.collector.status")
-        metric = view("system.collector.status", row)
-        state = (row or {}).get("last_value_text")
-        if row and state:
-            metric["raw_status"] = state
-            metric["status"] = ("agent_offline" if not online else "stale") if state == "available" and (not online or metric["stale"]) else state
-        elif any(r["metric_key"] in ENDPOINT_ITEMS and ENDPOINT_ITEMS[r["metric_key"]]["metadata"]["category"] == category for r in series):
-            relevant = [r for r in series if r["metric_key"] in ENDPOINT_ITEMS and ENDPOINT_ITEMS[r["metric_key"]]["metadata"]["category"] == category]
-            latest = max(relevant, key=lambda row: row.get("last_epoch") or -math.inf)
-            metric = view(latest["metric_key"], latest)
-        collector_statuses[category] = metric
-
-    filesystems, fs_truncated = resources("system.disk.filesystem.", "filesystem", tuple((field, "system.disk.filesystem."+field)
-        for field in ("total_bytes", "used_bytes", "available_bytes", "used_percent")), 64)
-    disks, disk_truncated = resources("system.disk.io.", "disk", (
-        ("read_bytes_total", "system.disk.io.read_bytes"), ("write_bytes_total", "system.disk.io.write_bytes"),
-        *((field, "system.disk.io."+field) for field in ("read_ops_total", "write_ops_total", "read_time_ms_total", "write_time_ms_total", "busy_time_ms_total"))), 64)
-
     def latest_rate(key, identifier):
         rates = metric_store.query_counter_rates(metric_key=key, agent_id=agent_id, resource_name=identifier,
                                                  since_epoch=start, until_epoch=now, points=2)
         return rates[-1]["rate_per_sec"] if rates else None
-
-    for disk in disks:
-        for field, key in (("read_bytes_per_sec", "system.disk.io.read_bytes"), ("write_bytes_per_sec", "system.disk.io.write_bytes"),
-                           ("read_iops", "system.disk.io.read_ops_total"), ("write_iops", "system.disk.io.write_ops_total")):
-            disk[field] = latest_rate(key, disk["resource_id"]) if disk["metrics"][key]["raw_status"] == "available" else None
-        busy = latest_rate("system.disk.io.busy_time_ms_total", disk["resource_id"]) if disk["metrics"]["system.disk.io.busy_time_ms_total"]["raw_status"] == "available" else None
-        disk["busy_percent"] = busy/10 if busy is not None and 0 <= busy <= 1000 else None
 
     interface_fields = (("rx_bytes_total", "network.interface.rx_bytes"), ("tx_bytes_total", "network.interface.tx_bytes"),
                         ("rx_packets_total", "network.interface.rx_packets"), ("tx_packets_total", "network.interface.tx_packets"),
@@ -234,6 +188,71 @@ def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settin
                 "ipv6": row.get("ipv6") or [], "classification": row.get("classification"), "rx_rate_bps": None, "tx_rate_bps": None,
                 "bandwidth_utilization_percent": None, "last_seen_at": None, "last_success_at": None, "stale": True, "resource_active": True, "metadata": {}})
 
+    metric_interfaces = [row for row in interfaces if row["resource_id"]]
+    selected_interface = interface_resource or next((row["resource_id"] for row in metric_interfaces if row["resource_active"]), None)
+    if interface_resource and not any(row["resource_id"] == interface_resource for row in metric_interfaces):
+        raise ValueError("unknown interface resource for this agent")
+    interface_history = history((("network.interface.rx_bytes", "rx_bytes_per_sec"), ("network.interface.tx_bytes", "tx_bytes_per_sec")), selected_interface) if selected_interface else []
+    for row in interface_history:
+        row.update(interface=selected_interface, rx_rate_bps_peak=8*row["rx_bytes_per_sec_peak"] if row.get("rx_bytes_per_sec_peak") is not None else None,
+                   tx_rate_bps_peak=8*row["tx_bytes_per_sec_peak"] if row.get("tx_bytes_per_sec_peak") is not None else None,
+                   rx_rate_bps=row["rx_bytes_per_sec"]*8 if row["rx_bytes_per_sec"] is not None else None,
+                   tx_rate_bps=row["tx_bytes_per_sec"]*8 if row["tx_bytes_per_sec"] is not None else None)
+    network_view = {
+        "agent_id": agent_id, "agent_status": agent_status, "hours": hours, "points": points,
+        "generated_at": _iso_from_epoch(now), "interfaces": interfaces,
+        "interface_history": interface_history, "interface_history_resource": selected_interface,
+    }
+    if traffic_only:
+        return {**network_view, "history_truncated": history_truncated}
+
+    host_rows = {row["metric_key"]: row for row in series if row["resource_type"] == "host" and not row["resource_name"]}
+    host_metrics = {key: view(key, host_rows.get(key)) for key, definition in ENDPOINT_ITEMS.items() if definition["resource_type"] == "host"}
+    uptime = inventory.get("uptime_seconds")
+    if host_metrics["system.uptime_seconds"]["raw_status"] == "never_collected" and isinstance(uptime, (int, float)) and not isinstance(uptime, bool) and math.isfinite(uptime) and uptime >= 0:
+        epoch = inventory.get("collected_at_epoch")
+        try:
+            epoch = float(epoch) if epoch is not None else datetime.fromisoformat(inventory_record["collected_at"]).timestamp()
+            if not math.isfinite(epoch):
+                raise ValueError("invalid inventory timestamp")
+        except (KeyError, TypeError, ValueError):
+            epoch = None
+        if epoch is not None:
+            metric = view("system.uptime_seconds", {"last_epoch": epoch, "last_success_epoch": epoch,
+                "last_value_numeric": uptime, "metadata": {"collection_status": "available", "source": "inventory"}})
+            metric["interval_seconds"] = settings.agent_inventory_interval_seconds
+            metric["stale"] = now-epoch > max(30, settings.agent_inventory_interval_seconds*3)
+            metric["status"] = "agent_offline" if not online else ("stale" if metric["stale"] else "available")
+            host_metrics["system.uptime_seconds"] = metric
+
+    collector_rows = _series_map_by_resource(series, {"system.collector.status"})
+    collector_statuses = {}
+    for category in CATEGORIES:
+        row = collector_rows.get(category, {}).get("system.collector.status")
+        metric = view("system.collector.status", row)
+        state = (row or {}).get("last_value_text")
+        if row and state:
+            metric["raw_status"] = state
+            metric["status"] = ("agent_offline" if not online else "stale") if state == "available" and (not online or metric["stale"]) else state
+        elif any(r["metric_key"] in ENDPOINT_ITEMS and ENDPOINT_ITEMS[r["metric_key"]]["metadata"]["category"] == category for r in series):
+            relevant = [r for r in series if r["metric_key"] in ENDPOINT_ITEMS and ENDPOINT_ITEMS[r["metric_key"]]["metadata"]["category"] == category]
+            latest = max(relevant, key=lambda row: row.get("last_epoch") or -math.inf)
+            metric = view(latest["metric_key"], latest)
+        collector_statuses[category] = metric
+
+    filesystems, fs_truncated = resources("system.disk.filesystem.", "filesystem", tuple((field, "system.disk.filesystem."+field)
+        for field in ("total_bytes", "used_bytes", "available_bytes", "used_percent")), 64)
+    disks, disk_truncated = resources("system.disk.io.", "disk", (
+        ("read_bytes_total", "system.disk.io.read_bytes"), ("write_bytes_total", "system.disk.io.write_bytes"),
+        *((field, "system.disk.io."+field) for field in ("read_ops_total", "write_ops_total", "read_time_ms_total", "write_time_ms_total", "busy_time_ms_total"))), 64)
+
+    for disk in disks:
+        for field, key in (("read_bytes_per_sec", "system.disk.io.read_bytes"), ("write_bytes_per_sec", "system.disk.io.write_bytes"),
+                           ("read_iops", "system.disk.io.read_ops_total"), ("write_iops", "system.disk.io.write_ops_total")):
+            disk[field] = latest_rate(key, disk["resource_id"]) if disk["metrics"][key]["raw_status"] == "available" else None
+        busy = latest_rate("system.disk.io.busy_time_ms_total", disk["resource_id"]) if disk["metrics"]["system.disk.io.busy_time_ms_total"]["raw_status"] == "available" else None
+        disk["busy_percent"] = busy/10 if busy is not None and 0 <= busy <= 1000 else None
+
     services, service_truncated = resources({"system.service.status", "system.service.enabled"}, "service",
         (("state", "system.service.status"), ("enabled", "system.service.enabled")), 32)
     service_allowlist = set(configured_services(getattr(settings, "agent_monitored_services", "")) + configured_services(inventory.get("monitored_services", [])))
@@ -260,27 +279,17 @@ def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settin
     summary = {field: metric["value_numeric"] for field, metric in summary_metrics.items()}
     summary.update(primary_filesystem_name=root["name"] if root else None, primary_filesystem_used_percent=root["used_percent"] if root else None)
 
-    metric_interfaces = [row for row in interfaces if row["resource_id"]]
-    selected_interface = interface_resource or next((row["resource_id"] for row in metric_interfaces if row["resource_active"]), None)
     selected_disk = disk_resource or next((row["resource_id"] for row in disks if row["resource_active"]), None)
-    if interface_resource and not any(row["resource_id"] == interface_resource for row in metric_interfaces):
-        raise ValueError("unknown interface resource for this agent")
     if disk_resource and not any(row["resource_id"] == disk_resource for row in disks):
         raise ValueError("unknown disk resource for this agent")
-    interface_history = history((("network.interface.rx_bytes", "rx_bytes_per_sec"), ("network.interface.tx_bytes", "tx_bytes_per_sec")), selected_interface) if selected_interface else []
-    for row in interface_history:
-        row.update(interface=selected_interface, rx_rate_bps_peak=8*row["rx_bytes_per_sec_peak"] if row.get("rx_bytes_per_sec_peak") is not None else None,
-                   tx_rate_bps_peak=8*row["tx_bytes_per_sec_peak"] if row.get("tx_bytes_per_sec_peak") is not None else None,
-                   rx_rate_bps=row["rx_bytes_per_sec"]*8 if row["rx_bytes_per_sec"] is not None else None,
-                   tx_rate_bps=row["tx_bytes_per_sec"]*8 if row["tx_bytes_per_sec"] is not None else None)
     disk_history = history((("system.disk.io.read_bytes", "read_bytes_per_sec"), ("system.disk.io.write_bytes", "write_bytes_per_sec")), selected_disk) if selected_disk else []
 
     filesystem = root or next((row for row in filesystems if row["resource_active"]), None)
     filesystem_history = history((("system.disk.filesystem.used_percent", "used_percent"),),
                                  filesystem["resource_id"]) if filesystem else []
-    return {"agent_id": agent_id, "agent_status": agent_status, "freshness": freshness, "hours": hours, "points": points,
+    return {**network_view, "freshness": freshness,
             "last_collected_at": _iso_from_epoch(last_epoch), "last_collected_epoch": last_epoch,
-            "last_successful_collection_at": _iso_from_epoch(last_success), "generated_at": _iso_from_epoch(now),
+            "last_successful_collection_at": _iso_from_epoch(last_success),
             "metrics_interval_seconds": settings.agent_metrics_interval_seconds, "collector_statuses": collector_statuses,
             "summary": summary, "summary_metrics": summary_metrics,
             "cpu": {"cores": cores, "history": history((("system.cpu.utilization", "utilization"), ("system.cpu.idle_percent", "idle"),
@@ -289,7 +298,6 @@ def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settin
                                            ("system.memory.used_bytes", "memory_used_bytes"), ("system.memory.available", "memory_available_bytes")))},
             "filesystems": filesystems, "filesystem_history": filesystem_history,
             "filesystem_history_name": filesystem["name"] if filesystem else None, "disks": disks, "disk_history": disk_history, "disk_history_resource": selected_disk,
-            "interfaces": interfaces, "interface_history": interface_history, "interface_history_resource": selected_interface,
             "services": services, "configured_services": sorted(service_allowlist), "sensors": sensors,
             "truncated": truncated or fs_truncated or disk_truncated or interface_truncated or service_truncated or sensor_truncated or core_truncated,
             "history_truncated": history_truncated,

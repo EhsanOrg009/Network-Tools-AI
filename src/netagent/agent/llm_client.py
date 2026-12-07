@@ -155,12 +155,24 @@ class LLMClient:
         try:
             models = self._client.with_options(timeout=self.settings.llm_connect_timeout_seconds).models.list()
             present = any(item.id == self.model for item in models.data)
-            return {"ok": present, "detail": "ready" if present else "model_not_found"}
+            status = {"ok": present, "detail": "ready" if present else "model_not_found"}
         except Exception as exc:
-            return {"ok": False, "detail": type(exc).__name__}
+            status = {"ok": False, "detail": type(exc).__name__}
+        self._provider_probe = (time.monotonic(), status)
+        return status
+
+    def last_connection_status(self) -> dict:
+        probe = self._provider_probe
+        if probe is None:
+            return {"ok": False, "detail": "unchecked"}
+        at, status = probe
+        if time.monotonic() - at > 120:
+            return {"ok": False, "detail": "stale"}
+        return dict(status)
 
     def __init__(self, settings: Settings):
         self._settings = settings
+        self._provider_probe: tuple[float, dict] | None = None
         self._client = OpenAI(
             base_url=settings.llm_base_url,
             api_key=settings.llm_api_key,

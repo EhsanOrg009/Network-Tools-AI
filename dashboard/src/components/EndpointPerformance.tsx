@@ -1,10 +1,12 @@
 import { useState } from "react";
 import type { AgentSummary, NetworkInterface } from "../lib/types";
 import { usePerformance } from "../lib/usePerformance";
+import type { RecentReads } from "../lib/recentReads";
 import {
-  bytes, finite, missing, percent, quantity, trafficRate, utcMillis,
+  bytes, finite, missing, percent, quantity, trafficRate,
   type AgentPerformanceBundle, type MetricValue,
 } from "../lib/monitoring";
+import { utcMillis } from "../lib/timestamps";
 import { Card, ErrorState, SkeletonRows, StatCard, StatusPill } from "./ui";
 import { CHART_COLORS } from "./charts";
 import { CollectionBadge, Facts, HistoryChart, Measure, ResourceState, Time } from "./PerformanceReadings";
@@ -91,11 +93,13 @@ function CollectionHealth({ data, agent }: { data: AgentPerformanceBundle; agent
   </Card>;
 }
 
-export default function EndpointPerformance({ agent, inventory }: { agent: AgentSummary; inventory: NetworkInterface[] }) {
+export default function EndpointPerformance({ agent, inventory, reads }: {
+  agent: AgentSummary; inventory: NetworkInterface[]; reads?: RecentReads<AgentPerformanceBundle>;
+}) {
   const [hours, setHours] = useState(1);
   const [disk, setDisk] = useState("");
   const [iface, setIface] = useState("");
-  const { latest: data, history, error, retry } = usePerformance(agent.id, hours, disk, iface);
+  const { latest: data, history, error, retry } = usePerformance(agent.id, hours, disk, iface, reads);
   const m = data?.summary_metrics ?? {};
 
   return <section className="performance" aria-label="عملکرد نقطهٔ پایانی">

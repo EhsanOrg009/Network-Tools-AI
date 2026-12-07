@@ -9,6 +9,7 @@ import { IconAgents, IconGauge, IconShield, IconWifi, IconInbox, IconTerminal, I
 import { severityLabel } from "../lib/format";
 import { CommandCenter } from "../components/CommandCenter";
 import { usePolling } from "../lib/polling";
+import { utcDayMillis } from "../lib/timestamps";
 
 export default function OverviewPage() {
   const [data, setData] = useState<Overview | null>(null);
@@ -99,7 +100,10 @@ export default function OverviewPage() {
         >
           <div className="trend-headline"><strong>{faNum(data.events.last_24h)}</strong><span className="small muted">رویداد در ۲۴ ساعت اخیر</span></div>
           <TrendChart
-            data={data.trend_7d}
+            data={data.trend_7d.flatMap(({ date, ...row }) => {
+              const timeMs = utcDayMillis(date);
+              return timeMs == null ? [] : [{ timeMs, ...row }];
+            })}
             series={[
               { key: "events", label: "رویداد خام", color: CHART_COLORS.accent2 },
               { key: "alerts", label: "هشدار امنیتی", color: CHART_COLORS.danger },

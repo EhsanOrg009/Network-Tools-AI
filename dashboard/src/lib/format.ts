@@ -1,5 +1,7 @@
 /** Persian formatting helpers: Asia/Tehran dates, smart numbers, durations. */
 
+import { validMillis } from "./timestamps";
+
 const TEHRAN = "Asia/Tehran";
 
 const tehranDT = new Intl.DateTimeFormat("fa-IR-u-ca-persian", {
@@ -27,6 +29,11 @@ const tehranDay = new Intl.DateTimeFormat("fa-IR", {
   day: "numeric",
 });
 
+const tehranTickTime = new Intl.DateTimeFormat("fa-IR", { timeZone: TEHRAN, hour: "2-digit", minute: "2-digit" });
+const tehranTickDay = new Intl.DateTimeFormat("fa-IR", {
+  timeZone: TEHRAN, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+});
+
 export function fmtDateTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const d = new Date(iso);
@@ -41,10 +48,10 @@ export function fmtTime(iso: string | null | undefined): string {
   return `${tehranTime.format(d)} (تهران)`;
 }
 
-export function fmtDayShort(iso: string, utc = true): string {
-  const d = new Date(utc ? `${iso}T00:00:00Z` : iso);
-  return tehranDay.format(d);
-}
+export const fmtDayShort = (millis: number) => validMillis(millis) ? tehranDay.format(millis) : "—";
+export const fmtTimestamp = (millis: number) => validMillis(millis) ? tehranDT.format(millis) : "—";
+export const fmtHistoryTick = (millis: number, multiDay: boolean) =>
+  validMillis(millis) ? (multiDay ? tehranTickDay : tehranTickTime).format(millis) : "—";
 
 /** "۴ دقیقه پیش" style relative time in Persian. */
 export function fmtAgo(iso: string | null | undefined): string {

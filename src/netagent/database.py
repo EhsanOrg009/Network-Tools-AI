@@ -3904,20 +3904,23 @@ class Database:
             self._commit()
 
     def list_traffic_samples(
-        self, agent_id: str, *, hours: float = 24, limit: int = 600
+        self, agent_id: str, *, hours: float = 24, limit: int = 600, include_connections: bool = True,
     ) -> list[dict[str, Any]]:
         since = datetime.now(timezone.utc).timestamp() - max(0.25, float(hours)) * 3600
+        connection_column = ", connections_json" if include_connections else ""
         with self._lock:
             rows = self._conn.execute(
-                """
+                f"""
                 SELECT id, ts, epoch, interface, rx_bytes, tx_bytes, rx_rate, tx_rate,
-                       active_connections, connections_json
+                       active_connections{connection_column}
                 FROM agent_traffic_samples
                 WHERE agent_id = ? AND epoch >= ?
                 ORDER BY epoch ASC LIMIT ?
                 """,
                 (agent_id, since, limit),
             ).fetchall()
+        if not include_connections:
+            return [dict(row) for row in rows]
         out = []
         for r in rows:
             d = dict(r)

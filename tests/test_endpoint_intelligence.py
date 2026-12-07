@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from netagent.agent.llm_client import LLMBusy
+from netagent.agent.llm_client import LLMBusy, LLMStructuredUnsupported, LLMTruncated
 from netagent.database import AnalysisQueueFull, Database
 from netagent.services import endpoint_analysis
 from netagent.services.endpoint_anomalies import findings
@@ -273,6 +273,51 @@ def test_analysis_retries_then_persists_or_rejects_invalid_references(db, settin
     assert len(db.list_ai_actions()) == 1
 
 
+@pytest.mark.parametrize("structured", [False, True])
+def test_endpoint_worker_passes_configured_report_format(db, settings, monkeypatch, structured):
+    agent = register_test_agent(db, "structured")
+    now = time.time()
+    store_samples(db, agent, [metric(CPU, now - 60, 96)])
+    job_id = create_job(db, settings, agent, now)
+    settings.llm_structured_outputs = structured
+    requests = []
+
+    def chat(llm, messages, *, trace, max_tokens, response_format):
+        requests.append(response_format)
+        return llm.chat(messages)
+
+    monkeypatch.setattr(endpoint_analysis, "traced_chat", chat)
+    assert endpoint_analysis.process_one(db, settings, Model())
+    assert len(requests) == 1
+    if structured:
+        schema = requests[0]["json_schema"]
+        assert schema["strict"] and schema["name"] == "endpoint_health"
+        assert set(schema["schema"]["required"]) == {"health", "summary", "findings", "correlations", "recommendations"}
+    else:
+        assert requests[0] is None
+    assert endpoint_analysis.get(db, agent, job_id)["status"] == "COMPLETED"
+
+
+@pytest.mark.parametrize(("exception", "message"), [
+    (LLMTruncated, "سقف توکن خروجی"),
+    (LLMStructuredUnsupported, "قالب ساختارمند"),
+])
+def test_endpoint_worker_explains_provider_output_failures(db, settings, exception, message):
+    agent = register_test_agent(db, "provider-error")
+    now = time.time()
+    store_samples(db, agent, [metric(CPU, now - 60, 96)])
+    job_id = create_job(db, settings, agent, now)
+
+    class Provider(Model):
+        def chat(self, messages):
+            raise exception("synthetic provider failure")
+
+    assert endpoint_analysis.process_one(db, settings, Provider())
+    job = endpoint_analysis.get(db, agent, job_id)
+    assert job["status"] == "FAILED" and message in job["error"] and job["report"] is None
+    assert db.list_ai_actions(kind="endpoint_recommendation") == []
+
+
 def test_expired_claim_reassigns_before_dispatch_and_fences_stale_completion(db, settings):
     agent = register_test_agent(db, "retry")
     now = time.time()
@@ -327,7 +372,12 @@ def test_real_background_worker_and_actions_api(settings, monkeypatch):
                 break
             time.sleep(0.05)
         assert detail["status"] == "COMPLETED", detail
-        assert client.get(route, headers=admin_headers()).json()["mode"] == "disabled"
+        history = client.get(route, headers=admin_headers()).json()
+        assert history["mode"] == "disabled" and history["worker_enabled"]
+        assert history["items"][0]["summary"] == detail["report"]["summary"]
+        assert history["items"][0]["first_finding"] == detail["report"]["findings"][0]["title"]
+        assert "report" not in history["items"][0] and "evidence" not in history["items"][0]
+        assert client.get(f"/api/admin/v1/agents/{other}/analyses", headers=admin_headers()).json()["items"] == []
         actions = "/api/admin/v1/ai-actions"
         response = client.get(actions + "?kind=endpoint_recommendation&status=OBSERVED&limit=1", headers=admin_headers()).json()
         assert not response["has_more"]
@@ -351,6 +401,29 @@ def test_real_background_worker_and_actions_api(settings, monkeypatch):
         assert rejected.status_code == 200 and rejected.json()["status"] == "REJECTED"
         assert len(client.get(actions + "?offset=1&limit=1", headers=admin_headers()).json()["items"]) == 1
         assert fake.calls == 2
+
+
+def test_manual_analysis_reports_worker_and_model_availability(full_client, db, monkeypatch):
+    agent = register_test_agent(db, "worker-status")
+    route = f"/api/admin/v1/agents/{agent}/analyses"
+    body = {"hours": 24, "request_key": str(uuid4())}
+    assert full_client.get(route).status_code == 401
+    disabled = full_client.get(route, headers=admin_headers()).json()
+    assert disabled["worker_enabled"] is False and disabled["worker_unavailable_reason"]
+    assert full_client.post(route, headers=admin_headers(), json=body).status_code == 503
+
+    cached = {"ok": False, "detail": "model_not_found"}
+    probe = SimpleNamespace(last_connection_status=lambda: cached,
+                            connection_status=lambda: pytest.fail("a cached observation requires no provider call"))
+    monkeypatch.setattr(full_client.app.state, "ai_worker", object())
+    monkeypatch.setattr(full_client.app.state, "llm", probe)
+    unavailable = full_client.get(route, headers=admin_headers()).json()
+    assert unavailable["worker_enabled"] is True and "پیدا نشد" in unavailable["worker_unavailable_reason"]
+    assert full_client.post(route, headers=admin_headers(), json=body).status_code == 503
+    assert endpoint_analysis.list_jobs(db, agent, 15, 0)[0] == []
+
+    cached.update(ok=True, detail="ready")
+    assert full_client.post(route, headers=admin_headers(), json=body).status_code == 202
 
 
 def test_heartbeat_gap_timeline_is_owned_and_range_filtered(full_client, db):

@@ -5,11 +5,15 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
+const { crc32, deflateSync } = require("node:zlib");
 
 const base = "http://127.0.0.1:8765";
+const fixtureState = process.env.DASHBOARD_QA_STATE_PATH || "/tmp/netagent-dashboard-qa-state";
 let token;
+let fixtureDirectory;
 const focusedIntelligence = process.argv.includes("--intelligence");
 const focusedPerformance = process.argv.includes("--performance");
+const focusedEndpoints = process.argv.includes("--endpoint");
 const output = path.resolve(process.env.DASHBOARD_QA_OUTPUT_DIR || "docs/dashboard");
 const artifacts = path.join(output, "screenshots");
 fs.mkdirSync(artifacts, { recursive: true });
@@ -25,10 +29,10 @@ async function readyFixture() {
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     try {
-      const state = fs.readFileSync("/tmp/netagent-dashboard-qa-state", "utf8").trim();
+      const state = fs.readFileSync(fixtureState, "utf8").trim();
       const candidate = fs.readFileSync(path.join(state, "token"), "utf8").trim();
       const response = await fetch(base + "/api/dashboard/v1/healthz", { headers: { Authorization: "Bearer " + candidate }, signal: AbortSignal.timeout(2000) });
-      if (response.ok) { token = candidate; return; }
+      if (response.ok) { token = candidate; fixtureDirectory = state; return; }
     } catch { /* The isolated fixture may still be starting. */ }
     await pause(100);
   }
@@ -58,7 +62,7 @@ async function until(expression, timeout = 12000) {
 }
 async function navigate(route) {
   await send("Page.navigate", { url: base + route });
-  await until(`location.pathname.replace(new RegExp('/$'), '') === ${JSON.stringify(route)} && document.readyState === 'complete' && !!document.querySelector('.page-heading h1')`);
+  await until(`location.pathname.replace(new RegExp('/$'), '') + location.search === ${JSON.stringify(route)} && document.readyState === 'complete' && !!document.querySelector('.page-heading h1')`);
   await until("!document.querySelector('.skeleton')");
   await pause(250);
   assert.equal(await evaluate("document.body.innerText.includes('اطلاعات در دسترس نیست')"), false, route + " shows an API error");
@@ -76,6 +80,143 @@ async function api(route, method = "GET", body) {
 }
 async function viewport(width, height) {
   await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 760 });
+}
+
+function fixturePng() {
+  const pixels = Buffer.alloc((1800 * 3 + 1) * 900);
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(1800); header.writeUInt32BE(900, 4);
+  header[8] = 8; header[9] = 2;
+  function chunk(type, data) {
+    const section = Buffer.concat([Buffer.from(type), data]);
+    const size = Buffer.alloc(4), checksum = Buffer.alloc(4);
+    size.writeUInt32BE(data.length);
+    checksum.writeUInt32BE(crc32(section));
+    return Buffer.concat([size, section, checksum]);
+  }
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", header),
+    chunk("IDAT", deflateSync(pixels)), chunk("IEND", Buffer.alloc(0))]);
+}
+
+async function verifyEndpointWorkflow() {
+  const control = action => api("/__qa__/endpoint/" + action, "POST");
+  const root = "/api/admin/v1/agents/agt_qa_2";
+  const agentRoute = "/dashboard/agents/agt_qa_2";
+  const record = scenario => results.push({ scenario, passed: true });
+  const button = label => `[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===${JSON.stringify(label)})`;
+  const click = async expression => { await until(`!!(${expression})`); await evaluate(`(${expression}).click()`); };
+  const bodyHas = text => `document.body.innerText.includes(${JSON.stringify(text)})`;
+  const graph = name => `!!document.querySelector('svg[aria-label="'+${JSON.stringify(name)}+'"]')`;
+  const apiReads = () => requests.filter(r => r.url.includes(root + "/traffic?") ||
+    r.url.includes("/agt_qa_2/performance?")).length;
+  await control("seed");
+  await navigate("/dashboard/agents");
+  await click(button("gateway-observability-01"));
+  await until(`location.pathname === ${JSON.stringify(agentRoute)}`);
+  const initial = apiReads();
+  await click(button("ترافیک"));
+  await until(graph("روند نرخ ترافیک رابط") + " && " + graph("تاریخچهٔ پهنای باند رابط"));
+  await until(bodyHas("نمونه‌های کنارگذاشته‌شده به دلیل زمان نامعتبر"));
+  await until(bodyHas("198.51.100.8:443"));
+  assert.ok(await evaluate("!!document.querySelector('table[aria-label=\"شمارنده‌های تجمعی رابط انتخابی\"]')"));
+  record("Traffic keeps both charts, counters and the latest TCP snapshot when a stored timestamp is malformed");
+  await click(button("سیستم"));
+  await click(button("ترافیک"));
+  await until(graph("روند نرخ ترافیک رابط") + " && " + graph("تاریخچهٔ پهنای باند رابط"));
+  assert.equal(apiReads(), initial + 2);
+  record("Returning to a fresh Traffic tab reuses both reads");
+
+  await click(button("مدیریت"));
+  await click(button("دریافت تصویر صفحه"));
+  const agentToken = fs.readFileSync(path.join(fixtureDirectory, "agent-token"), "utf8").trim();
+  const headers = { Authorization: "Bearer " + agentToken, "Content-Type": "application/json" };
+  let task;
+  for (let round = 0; round < 30 && !task; round++) {
+    const response = await fetch(base + "/api/agent/v1/tasks/next", { headers });
+    assert.equal(response.status, 200);
+    task = (await response.json()).task;
+    if (!task) await pause(100);
+  }
+  assert.ok(task?.envelope);
+  assert.equal(task.type, "screen_capture");
+  const png = fixturePng();
+  const posted = await fetch(base + "/api/agent/v1/tasks/" + task.task_id + "/result", { method: "POST", headers,
+    body: JSON.stringify({ ok: true, result: { ok: true, format: "png", size_bytes: png.length, data_base64: png.toString("base64") } }) });
+  assert.equal(posted.status, 200);
+  const tasks = await api("/api/admin/v1/tasks?agent_id=agt_qa_2&limit=10");
+  assert.ok(!JSON.stringify(tasks).includes("data_base64"));
+  await click("document.querySelector('.screenshot-preview-button')");
+  const picture = "document.querySelector('.screenshot-canvas img')";
+  await until(picture + "?.complete && " + picture + ".naturalWidth === 1800");
+  const fit = await evaluate(`(() => { const img = ${picture}, r = img.getBoundingClientRect(); return [r.width, r.height, img.naturalHeight]; })()`);
+  assert.ok(fit[0] < 1800 && Math.abs(fit[0] / fit[1] - 2) < 0.02);
+  assert.equal(fit[2], 900);
+  await click(button("اندازه اصلی (۱:۱)"));
+  assert.equal(await evaluate(picture + ".getBoundingClientRect().width"), 1800);
+  await click("document.querySelector('.screenshot-dialog button[aria-label=\"بستن پنجره\"]')");
+  await until("!document.querySelector('.screenshot-dialog[open]')");
+  record("A signed fixture screenshot preserves the 1,800 × 900 PNG, aspect ratio, fit and 1:1 zoom");
+
+  await control("hold");
+  await click(`document.querySelector('a[href="${agentRoute}?tab=analysis"]')`);
+  const submit = button("شروع تحلیل");
+  await until(`!!(${submit}) && !(${submit}).disabled`);
+  const period = `document.querySelector('label.perf-select select')`;
+  async function select(value) {
+    await evaluate(`(() => { const select=${period}; select.value=${JSON.stringify(value)};
+      select.dispatchEvent(new Event('change',{bubbles:true})); })()`);
+  }
+  await select("1");
+  await evaluate(`(() => { const form=(${submit}).form; form.requestSubmit(); form.requestSubmit(); })()`);
+  await until("new URLSearchParams(location.search).has('analysis')");
+  const id = await evaluate("new URLSearchParams(location.search).get('analysis')");
+  const posts = requests.filter(r => r.method === "POST" && r.url === base + root + "/analyses");
+  assert.equal(posts.length, 1);
+  assert.equal(JSON.parse(posts[0].body).hours, 1);
+  await until(bodyHas("در حال تحلیل مدل"), 12000);
+  const active = await api(root + "/analyses/" + id);
+  assert.equal(active.status, "ANALYZING");
+  assert.equal(active.agent_id, "agt_qa_2");
+  assert.equal(active.end_epoch - active.start_epoch, 3600);
+  assert.equal((await api(root + "/analyses")).mode, "disabled");
+  record("The Agent header starts one correctly scoped background job in Disabled admission mode and shows running status");
+
+  await control("release");
+  await until(bodyHas("QA endpoint evidence reviewed."), 20000);
+  const completed = await api(root + "/analyses/" + id);
+  assert.equal(completed.status, "COMPLETED");
+  assert.ok(completed.report.findings[0].evidence.length > 0);
+  assert.ok(await evaluate(bodyHas(completed.report.findings[0].evidence[0])));
+  record("The completed report renders structured findings and evidence references");
+  await control("fail");
+  await select("24");
+  await click(submit);
+  await until(bodyHas("Model report or configured evidence context did not satisfy analysis limits"), 20000);
+  await click(`document.querySelector('table[aria-label="تحلیل‌های قبلی"] a[href="${agentRoute}?tab=analysis&analysis=${id}"]')`);
+  await until(bodyHas("QA endpoint evidence reviewed."));
+  await navigate(agentRoute + "?tab=analysis&analysis=" + id);
+  await until(bodyHas("QA endpoint evidence reviewed."));
+  record("Failed jobs give readable feedback and an earlier completed report opens and survives a direct reload");
+
+  const other = "/api/admin/v1/agents/agt_qa_1/analyses";
+  assert.equal((await fetch(base + other + "/" + id, { headers: { Authorization: "Bearer " + token } })).status, 404);
+  assert.equal((await fetch(base + root + "/analyses")).status, 401);
+  await navigate("/dashboard/agents/agt_qa_1?tab=analysis");
+  await until(bodyHas("تحلیلی ثبت نشده است"));
+  await control("disable");
+  await navigate(agentRoute + "?tab=analysis");
+  await until(bodyHas("کارگر تحلیل هوش مصنوعی فعال نیست."));
+  assert.ok(await evaluate(`(${submit}).disabled`));
+  assert.ok(await evaluate(bodyHas("Analyze Endpoint")));
+  assert.ok(await evaluate("!!document.querySelector('table[aria-label=\"تحلیل‌های قبلی\"]')"));
+  await control("enable");
+  record("Agent isolation and administrator authorization hold, and a disabled worker leaves history and the action visible");
+  await navigate("/dashboard/agents/agt_qa_3");
+  await click(button("ترافیک"));
+  await until(bodyHas("عامل در دسترس نیست"));
+  await until(bodyHas("نمونه‌ای ثبت نشده"));
+  record("The offline Agent keeps historical Traffic available and reports empty optional history");
+  assert.deepEqual(errors, []);
 }
 
 async function verifyIntelligence() {
@@ -189,7 +330,9 @@ async function verifyPerformance() {
   const net = 'svg[aria-label="نرخ دریافت و ارسال رابط"]';
   const graph = (selector) => `document.querySelector(${JSON.stringify(selector)})`;
   await open("agt_qa_2");
-  await until("document.querySelectorAll('.performance svg[role=img]').length === 4");
+  const charts = ["تاریخچهٔ مصرف پردازنده", "تاریخچهٔ مصرف RAM و Swap", "تاریخچهٔ مصرف فایل‌سیستم",
+    "نرخ خواندن و نوشتن دیسک", "نرخ دریافت و ارسال رابط"];
+  await until(`${JSON.stringify(charts)}.every(label => document.querySelector('svg[aria-label="' + label + '"]'))`);
   assert.equal(await evaluate("document.querySelector('.performance').closest('[dir=rtl]') !== null"), true);
   const tableRows = (name) => evaluate(`Array.from(document.querySelector('table[aria-label="${name}"]').tBodies[0].rows).map(r => r.innerText)`);
   assert.deepEqual((await tableRows("فضای فایل‌سیستم‌ها")).map(r => r.includes("/srv")), [false, true]);
@@ -199,7 +342,7 @@ async function verifyPerformance() {
   assert.ok(interfaces.some(r => r.includes("eth0") && r.includes("192.0.2.2")));
   assert.ok((await tableRows("سرویس‌های پیکربندی‌شده")).some(r => r.includes("chronyd") && r.includes("هنوز جمع‌آوری نشده")));
   assert.ok((await tableRows("سلامت جمع‌آورنده‌ها")).some(r => r.includes("دسترسی کافی نیست")));
-  record("Agent Detail opens Performance in RTL with four history plots, CPU, RAM/swap, two mounts, disks, independent interfaces, configured services and collector health");
+  record("Agent Detail opens all five Performance histories in RTL, with two mounts, disks, interfaces, services and collector health");
   assert.ok(await evaluate("document.querySelector('.perf-summary').innerText.includes('پیکربندی نشده')"));
   assert.ok(await evaluate("document.querySelector('.perf-charts').innerText.includes('دادهٔ قدیمی')"));
   assert.ok(interfaces.find(r => r.includes("wg0")).includes("—"));
@@ -285,7 +428,7 @@ async function verifyPerformance() {
       const response = message.params.response;
       if (response.url.startsWith(base + "/api/") && response.status >= 400) errors.push(response.status + " " + response.url);
     } else if (message.method === "Network.requestWillBeSent") {
-      requests.push({ method: message.params.request.method, url: message.params.request.url });
+      requests.push({ method: message.params.request.method, url: message.params.request.url, body: message.params.request.postData });
     }
   });
   await send("Runtime.enable"); await send("Page.enable"); await send("Network.enable"); await send("Log.enable");
@@ -298,7 +441,7 @@ async function verifyPerformance() {
   await send("Page.bringToFront");
   await viewport(1440, 1000);
   const bootstrap = await send("Page.addScriptToEvaluateOnNewDocument", { source: "localStorage.clear(); localStorage.setItem('netagent.theme', 'dark')" });
-  await send("Page.navigate", { url: base + (focusedPerformance ? "/dashboard/agents" : "/dashboard/security") });
+  await send("Page.navigate", { url: base + (focusedPerformance || focusedEndpoints ? "/dashboard/agents" : "/dashboard/security") });
   await until("!!document.querySelector('#admin-token')");
   await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: bootstrap.identifier });
   assert.equal(await evaluate("document.documentElement.dataset.theme"), "dark");
@@ -306,6 +449,13 @@ async function verifyPerformance() {
   await evaluate(`(() => { const input = document.querySelector('#admin-token'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(token)}); input.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   await pause(100);
   await evaluate("document.querySelector('.login-form button[type=submit]').click()");
+  if (focusedEndpoints) {
+    await until("!!document.querySelector('.page-heading h1')");
+    await verifyEndpointWorkflow();
+    console.log(JSON.stringify({ passed: results.length, errors, results }));
+    socket.close();
+    return;
+  }
   if (focusedIntelligence) {
     await until("!!document.querySelector('.page-heading h1')");
     await verifyIntelligence();
@@ -522,4 +672,4 @@ async function verifyPerformance() {
   fs.writeFileSync(path.join(output, "browser-verification.json"), JSON.stringify({ timestamp: new Date().toISOString(), browser: (await send("Browser.getVersion")).product, environment: "isolated synthetic evidence/model, real FastAPI and browser", results, errors }, null, 2) + "\n");
   console.log(JSON.stringify({ passed: results.length, runtimeErrors: errors.length, screenshots: artifacts }));
   socket.close();
-})().catch((error) => { console.error(error.message); if (socket) socket.close(); process.exitCode = 1; });
+})().catch((error) => { console.error(error.stack ?? error.message); if (socket) socket.close(); process.exitCode = 1; });

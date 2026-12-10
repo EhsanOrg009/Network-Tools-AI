@@ -52,7 +52,7 @@ def run_investigation(
             ],
             context_summary=ActivityTrace.context_digest({
                 "trigger": trigger,
-                "question": question,
+                "question_chars": len(question or ""),
                 "evidence_keys": sorted(evidence.keys()),
             }),
         ) if llm is not None else None

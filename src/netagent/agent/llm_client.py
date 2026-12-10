@@ -13,26 +13,58 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import wraps
-from typing import Callable
 
 import httpx
 
-from openai import APIConnectionError, APITimeoutError, OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, DefaultAsyncHttpxClient, OpenAI
+
+from netagent.services.job_control import JobCancelled, JobTimedOut, bounded_timeout, checkpoint, current_job
 
 from netagent.config import Settings
 
 
 class LLMUnavailable(RuntimeError):
-    """The LLM endpoint is unreachable, timed out, or answered unusably."""
+    """A temporary provider failure before any usable output."""
+
+    retryable = True
 
 
 class LLMTimeout(LLMUnavailable):
     """Generation timed out; the server may still be finishing it."""
+
+    cooldown = True
+
+    def __init__(self, message, *, phase=None, kind=None, partial=False, cooldown=True):
+        super().__init__(message)
+        self.phase = phase
+        self.kind = kind
+        self.retryable = not partial
+        self.cooldown = cooldown
+
+
+class LLMPermanentError(LLMUnavailable):
+    """Repeating the same request cannot fix its configuration or result."""
+
+    retryable = False
+
+
+class LLMStreamInterrupted(LLMPermanentError):
+    """The provider delivered partial output or omitted a completion signal."""
+
+
+class LLMRateLimited(LLMUnavailable):
+    """The provider rejected this attempt before generation."""
 
 
 class LLMBusy(LLMUnavailable):
@@ -49,15 +81,16 @@ def _serialized(method):
             if time.monotonic() < self._cooldown_until:
                 raise LLMBusy("model is cooling down after a timed-out request")
             return method(self, *args, **kwargs)
-        except LLMTimeout:
-            self._cooldown_until = time.monotonic() + self.settings.llm_timeout_cooldown_seconds
+        except LLMTimeout as exc:
+            if exc.cooldown:
+                self._cooldown_until = time.monotonic() + self.settings.llm_timeout_cooldown_seconds
             raise
         finally:
             self._generation_lock.release()
     return run
 
 
-class LLMContextTooLong(RuntimeError):
+class LLMContextTooLong(LLMPermanentError):
     """The prompt exceeded the model context; caller should trim and retry."""
 
 
@@ -75,7 +108,7 @@ class LLMTruncated(LLMUnavailable):
     """
 
 
-class LLMStructuredUnsupported(LLMUnavailable):
+class LLMStructuredUnsupported(LLMPermanentError):
     """The provider rejected response_format; security analysis fails closed
     rather than disabling its schema constraints."""
 
@@ -89,30 +122,60 @@ _CONTEXT_MARKERS = (
     "input length exceeds",
 )
 
-_STRUCTURED_MARKERS = (
-    "response_format",
-    "json_schema",
-    "structured",
-    "not supported",
-    "invalid option",
-)
+request_context = ContextVar("llm_request_context", default=None)
+log = logging.getLogger("uvicorn.error.netagent.llm")
+_analysis_deadline = ContextVar("analysis_deadline", default=float("inf"))
 
 
-def _classify_provider_error(exc: Exception) -> RuntimeError:
-    message = str(exc).lower()
-    if any(marker in message for marker in _CONTEXT_MARKERS):
-        return LLMContextTooLong(str(exc)[:300])
-    if "response_format" in message or "json_schema" in message or (
-        "structured" in message and "not supported" in message
-    ):
-        return LLMStructuredUnsupported(
-            f"structured output unsupported: {str(exc)[:250]}"
-        )
-    if "connection" in message or "timeout" in message or "timed out" in message:
-        return LLMUnavailable(f"LLM request failed: {exc.__class__.__name__}")
-    return LLMUnavailable(
-        f"LLM error: {exc.__class__.__name__}: {str(exc)[:200]}"
-    )
+@contextmanager
+def analysis_deadline(deadline):
+    """All provider calls in one analysis share its remaining wall time."""
+    token = _analysis_deadline.set(min(deadline, _analysis_deadline.get()))
+    try:
+        yield
+    finally:
+        _analysis_deadline.reset(token)
+
+
+def _classify_provider_error(exc, phase, partial):
+    # SDK messages can contain URLs, credentials, provider bodies and prompts.
+    # Inspect known markers locally and expose only allowlisted diagnoses.
+    cause = exc.__cause__ if isinstance(exc, APITimeoutError) else exc
+    if isinstance(exc, (APITimeoutError, httpx.TimeoutException)):
+        kind = type(cause).__name__ if isinstance(cause, httpx.TimeoutException) else "APITimeoutError"
+        return LLMTimeout(f"{phase}: {kind}", phase=phase, kind=kind, partial=partial,
+                          cooldown=not isinstance(cause, (httpx.ConnectTimeout, httpx.PoolTimeout)))
+    if partial:
+        return LLMStreamInterrupted("stream interrupted after partial output")
+    if isinstance(exc, APIStatusError):
+        status = exc.status_code
+        if status == 429:
+            error = LLMRateLimited("provider rate limit (HTTP 429)")
+            retry_after = exc.response.headers.get("Retry-After", "")
+            try:
+                seconds = int(retry_after)
+            except ValueError:
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                except (ValueError, OverflowError, TypeError):
+                    seconds = 0
+            error.retry_after = max(0, min(600, seconds))
+            return error
+        if status >= 500 or status == 408:
+            return LLMUnavailable(f"provider temporarily unavailable (HTTP {status})")
+        if status in (400, 413, 422):
+            message = str(exc).lower()
+            if any(marker in message for marker in _CONTEXT_MARKERS):
+                return LLMContextTooLong("input exceeds provider context length")
+            if "response_format" in message or "json_schema" in message or "structured" in message:
+                return LLMStructuredUnsupported("provider rejected structured output")
+        return LLMPermanentError(f"provider rejected request (HTTP {status})")
+    if isinstance(exc, (APIConnectionError, httpx.TransportError, ConnectionError)):
+        return LLMUnavailable(f"{phase}: provider connection failure")
+    return LLMPermanentError(f"{phase}: invalid provider response")
 
 
 class LLMClient:
@@ -146,44 +209,54 @@ class LLMClient:
         self._metadata.usage = value
 
     def _request_timeout(self):
-        from netagent.services.job_control import bounded_timeout
+        setup = bounded_timeout(self.settings.llm_connect_timeout_seconds)
         return httpx.Timeout(bounded_timeout(self.settings.llm_timeout_seconds),
-                             connect=bounded_timeout(self.settings.llm_connect_timeout_seconds))
+                             connect=setup, write=setup, pool=setup)
+
+    @property
+    def cooldown_remaining(self):
+        return max(0, self._cooldown_until - time.monotonic())
+
+    @property
+    def generation_in_progress(self) -> bool:
+        return self._generation_lock.locked()
 
     def connection_status(self) -> dict:
-        """Read the provider model list without starting a generation."""
+        """Probe the model list for the worker or an explicit administrator check."""
         try:
             models = self._client.with_options(timeout=self.settings.llm_connect_timeout_seconds).models.list()
             present = any(item.id == self.model for item in models.data)
             status = {"ok": present, "detail": "ready" if present else "model_not_found"}
         except Exception as exc:
             status = {"ok": False, "detail": type(exc).__name__}
-        self._provider_probe = (time.monotonic(), status)
+        self._probe = (time.monotonic(), status)
         return status
 
-    def last_connection_status(self) -> dict:
-        probe = self._provider_probe
-        if probe is None:
+    def last_connection_status(self):
+        observed = self._probe
+        if observed is None:
             return {"ok": False, "detail": "unchecked"}
-        at, status = probe
-        if time.monotonic() - at > 120:
-            return {"ok": False, "detail": "stale"}
-        return dict(status)
+        at, status = observed
+        age = round(time.monotonic() - at, 1)
+        if age > 120:
+            return {"ok": False, "detail": "stale", "age_seconds": age}
+        return {**status, "age_seconds": age}
 
     def __init__(self, settings: Settings):
         self._settings = settings
-        self._provider_probe: tuple[float, dict] | None = None
-        self._client = OpenAI(
-            base_url=settings.llm_base_url,
-            api_key=settings.llm_api_key,
-            timeout=self._request_timeout(),
-            max_retries=0,
-        )
+        self._probe = None
+        self._tls_context = httpx.create_ssl_context()
+        self._client = OpenAI(base_url=settings.llm_base_url, api_key=settings.llm_api_key,
+                              timeout=self._request_timeout(), max_retries=0)
         self.model = settings.llm_model
-        # observability of the *last* real completion (single-writer worker);
-        # read right after a call — e.g. by traced_chat → Activity Monitor.
-        self.last_finish_reason: str | None = None
-        self.last_usage: object | None = None
+        self._ensure_runtime()
+
+    def _generation_client(self):
+        # A generation owns its socket pool and event loop. Cancellation closes
+        # both on this worker before the generation lock is released.
+        return AsyncOpenAI(base_url=self.settings.llm_base_url, api_key=self.settings.llm_api_key,
+                           timeout=self._request_timeout(), max_retries=0,
+                           http_client=DefaultAsyncHttpxClient(verify=self._tls_context))
 
     @property
     def settings(self) -> Settings:
@@ -192,192 +265,185 @@ class LLMClient:
     def close(self) -> None:
         self._client.close()
 
-    @_serialized
-    def chat(
-        self,
-        messages: list[dict[str, str]],
-        max_tokens: int | None = None,
-        *,
-        response_format: dict | None = None,
-        call_started_cb: Callable[[], None] | None = None,
-    ) -> str:
-        """Send a chat completion and return assistant text content.
+    def chat(self, messages, max_tokens=None, *, response_format=None, call_started_cb=None) -> str:
+        return self._generate(messages, max_tokens, response_format, False, None, call_started_cb)
 
-        Raises LLMUnavailable on connection/timeout problems,
-        LLMContextTooLong when the prompt does not fit the context window,
-        and :class:`LLMTruncated` when the answer was cut off by the token
-        limit (never a complete answer).
-        """
-        s = self._settings
-        self.last_finish_reason = None
-        self.last_usage = None
-        try:
-            kwargs: dict = dict(
-                model=s.llm_model,
-                messages=messages,
-                temperature=s.llm_temperature,
-                max_tokens=max_tokens or s.llm_max_output_tokens,
-                stream=False,
-            )
-            kwargs["timeout"] = self._request_timeout()
-            if response_format is not None:
-                kwargs["response_format"] = response_format
-            if call_started_cb is not None:
-                call_started_cb()
-            response = self._client.chat.completions.create(**kwargs)
-        except APITimeoutError as exc:
-            raise LLMTimeout("LLM request failed: APITimeoutError") from exc
-        except APIConnectionError as exc:
-            raise LLMUnavailable(f"LLM request failed: {exc.__class__.__name__}") from exc
-        except Exception as exc:  # openai raises several internals types
-            raise _classify_provider_error(exc) from exc
-
-        self._record_completion_meta(response)
-        finish = self.last_finish_reason
-        try:
-            message = response.choices[0].message
-            content = message.content
-        except (AttributeError, IndexError) as exc:
-            raise LLMUnavailable("LLM returned an unexpected response shape") from exc
-        if not content:
-            # Some local reasoning models emit their visible answer in a
-            # separate "reasoning" field; use it as a bounded fallback so
-            # JSON extraction still works for models that stopped normally.
-            reasoning = getattr(message, "reasoning", None) or getattr(
-                message, "reasoning_content", None
-            )
-            if reasoning and isinstance(reasoning, str) and finish != "length":
-                content = reasoning[-(s.llm_max_input_chars // 2):]
-        if finish == "length":
-            raise LLMTruncated(
-                "output truncated by the token limit (finish_reason=length)"
-            )
-        if finish is None:
-            raise LLMUnavailable("LLM response has no finish signal")
-        if not content:
-            raise LLMUnavailable("LLM returned an empty response")
-        return content
-
-    # -- streaming ------------------------------------------------------------
+    def chat_stream(self, messages, max_tokens=None, *, first_token_cb=None,
+                    response_format=None, call_started_cb=None) -> str:
+        return self._generate(messages, max_tokens, response_format, True, first_token_cb, call_started_cb)
 
     @_serialized
-    def chat_stream(
-        self,
-        messages: list[dict[str, str]],
-        max_tokens: int | None = None,
-        *,
-        first_token_cb=None,
-        response_format: dict | None = None,
-        call_started_cb: Callable[[], None] | None = None,
-    ) -> str:
-        """Chat completion with real streaming; the full text is returned so
-        callers keep the same contract as :meth:`chat`, but timing milestones
-        become observable (first token, in-flight generation; finish reason
-        and token usage recorded on ``self`` afterwards).
+    def _generate(self, messages, max_tokens, response_format, stream, first_token_cb, call_started_cb):
+        self.last_finish_reason = self.last_usage = None
+        start = time.monotonic()
+        job = current_job.get()
+        deadline, deadline_kind = min(
+            (start + self.settings.llm_timeout_seconds, "generation_deadline"),
+            (_analysis_deadline.get(), "analysis_deadline"),
+            (job.deadline if job else float("inf"), "job_deadline"),
+            key=lambda budget: budget[0],
+        )
+        first = None
+        input_chars = sum(len(message["content"]) for message in messages)
+        status = "completed"
+        timeout_type = timeout_phase = timeout_kind = None
+        timing = {"dispatch": None, "headers": None, "chunk": None}
 
-        ``first_token_cb`` is invoked exactly once, when the first *actual
-        content* delta arrives. Raises :class:`LLMStreamEmpty` when the stream
-        finished without any content delta, :class:`LLMTruncated` when the
-        provider stopped for the token limit, and :class:`LLMUnavailable`
-        when the stream ended without a terminate signal (disconnect).
-        """
-        s = self._settings
-        self.last_finish_reason = None
-        self.last_usage = None
+        def first_token():
+            nonlocal first
+            first = time.monotonic()
+            if first_token_cb:
+                first_token_cb()
+
         try:
-            kwargs: dict = dict(
-                model=s.llm_model,
-                messages=messages,
-                temperature=s.llm_temperature,
-                max_tokens=max_tokens or s.llm_max_output_tokens,
-                stream=True,
-                stream_options={"include_usage": True},
-            )
-            from netagent.services.job_control import bounded_timeout, checkpoint
-            deadline = time.monotonic() + bounded_timeout(s.llm_timeout_seconds)
-            kwargs["timeout"] = self._request_timeout()
-            if response_format is not None:
-                kwargs["response_format"] = response_format
-            if call_started_cb is not None:
-                call_started_cb()
-            stream = self._client.chat.completions.create(**kwargs)
-        except APITimeoutError as exc:
-            raise LLMTimeout("LLM request failed: APITimeoutError") from exc
-        except APIConnectionError as exc:
-            raise LLMUnavailable(f"LLM request failed: {exc.__class__.__name__}") from exc
+            checkpoint()
+            if input_chars > self.settings.llm_max_input_chars:
+                raise LLMContextTooLong("input exceeds configured character budget")
+            return asyncio.run(self._completion(messages, max_tokens, response_format, stream,
+                                                first_token, call_started_cb, deadline, deadline_kind, timing))
         except Exception as exc:
-            raise _classify_provider_error(exc) from exc
-
-        parts: list[str] = []
-        first_token_logged = False
-        finish: str | None = None
-        usage: object | None = None
-        try:
-            for chunk in stream:
-                if time.monotonic() >= deadline:
-                    raise LLMTimeout("LLM stream exceeded generation deadline")
-                checkpoint()
-                chunk_usage = getattr(chunk, "usage", None)
-                if chunk_usage is not None:
-                    usage = chunk_usage
-                choices = getattr(chunk, "choices", None)
-                if not choices:
-                    continue
-                choice = choices[0]
-                chunk_finish = getattr(choice, "finish_reason", None)
-                if chunk_finish:
-                    finish = chunk_finish
-                delta = getattr(choice, "delta", None)
-                content = getattr(delta, "content", None)
-                if isinstance(content, str) and content:
-                    if first_token_cb is not None and not first_token_logged:
-                        first_token_logged = True
-                        first_token_cb()
-                    parts.append(content)
-        except (APITimeoutError, httpx.TimeoutException) as exc:
-            # The SDK wraps errors opening a stream, but HTTPX can raise
-            # directly while consuming it. Apply the same retry quarantine.
-            raise LLMTimeout(f"LLM stream failed: {type(exc).__name__}") from exc
-        except APIConnectionError as exc:
-            raise LLMUnavailable(f"LLM stream failed: {exc.__class__.__name__}") from exc
+            status = type(exc).__name__
+            if isinstance(exc, LLMTimeout):
+                timeout_type = str(exc)
+                timeout_phase, timeout_kind = exc.phase, exc.kind
+            elif isinstance(exc, JobTimedOut):
+                timeout_type = timeout_kind = "job_deadline"
+                timeout_phase = None
+            raise
         finally:
-            close = getattr(stream, "close", None)
-            if close is not None:
-                close()
+            end = time.monotonic()
+            usage = self.last_usage
+            dispatch, headers, chunk = (timing[k] for k in ("dispatch", "headers", "chunk"))
+            log.info("%s", json.dumps({
+                "event": "llm_request", "provider": self.settings.llm_provider, "model": self.settings.llm_model,
+                "job_id": job.job_id if job else None, **(request_context.get() or {}),
+                "duration_ms": round((end - start) * 1000, 1), "streaming": stream,
+                "dispatched": dispatch is not None,
+                "request_ms": round((end - dispatch) * 1000, 1) if dispatch is not None else None,
+                "headers_ms": round((headers - dispatch) * 1000, 1) if headers is not None else None,
+                "first_chunk_ms": round((chunk - dispatch) * 1000, 1) if chunk is not None else None,
+                "stream_ms": round((end - headers) * 1000, 1) if headers is not None else None,
+                "first_token_ms": round((first - dispatch) * 1000, 1) if first is not None else None,
+                "input_chars": input_chars,
+                "input_tokens": getattr(usage, "prompt_tokens", None),
+                "output_tokens": getattr(usage, "completion_tokens", None),
+                "timeout_type": timeout_type, "timeout_phase": timeout_phase,
+                "timeout_kind": timeout_kind, "status": status,
+            }))
 
-        self.last_finish_reason = finish
-        self.last_usage = usage
-        text = "".join(parts)
-        if finish == "length":
-            raise LLMTruncated(
-                "output truncated by the token limit (finish_reason=length)"
-            )
-        if finish is None:
-            # the stream ended without a terminate chunk: a disconnect, not a
-            # complete answer — never return a half-received JSON as success
-            raise LLMUnavailable("LLM stream ended without a finish signal")
-        if not text.strip():
-            raise LLMStreamEmpty("stream completed without content deltas")
-        return text
+    async def _completion(self, messages, max_tokens, response_format, streaming,
+                          first_token_cb, call_started_cb, deadline, deadline_kind, timing):
+        s = self.settings
+        kwargs = dict(model=s.llm_model, messages=messages, temperature=s.llm_temperature,
+                      max_tokens=min(max_tokens or s.llm_max_output_tokens, s.llm_max_output_tokens),
+                      stream=streaming)
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+        if streaming:
+            kwargs["stream_options"] = {"include_usage": True}
+        loop = asyncio.get_running_loop()
+        end = loop.time() + deadline - time.monotonic()
+        first_end = min(end, loop.time() + s.llm_first_content_timeout_seconds) if streaming else end
+        job = current_job.get()
+        task = asyncio.current_task()
+        handle = None
 
-    def _record_completion_meta(self, response: object) -> None:
+        def check_cancel():
+            nonlocal handle
+            if job.cancel.is_set():
+                task.cancel()
+            else:
+                handle = loop.call_later(0.1, check_cancel)
+
+        if job:
+            check_cancel()
+        parts = []
+        phase = "request"
         try:
-            self.last_finish_reason = response.choices[0].finish_reason  # type: ignore[attr-defined]
-            self.last_usage = getattr(response, "usage", None)  # type: ignore[attr-defined]
-        except (AttributeError, IndexError):
-            self.last_finish_reason = None
-            self.last_usage = None
+            async with asyncio.timeout_at(first_end) as timer, self._generation_client() as client:
+                checkpoint()
+                if loop.time() >= first_end:
+                    raise TimeoutError
+                if call_started_cb:
+                    call_started_cb()
+                checkpoint()
+                if loop.time() >= first_end:
+                    raise TimeoutError
+                timing["dispatch"] = time.monotonic()
+                response = await client.chat.completions.create(**kwargs)
+                if streaming:
+                    phase = "first_token"
+                    timing["headers"] = time.monotonic()
+                    async with response:
+                        async for chunk in response:
+                            checkpoint()
+                            if loop.time() >= timer.when():
+                                raise TimeoutError
+                            if timing["chunk"] is None:
+                                timing["chunk"] = time.monotonic()
+                            if getattr(chunk, "usage", None) is not None:
+                                self.last_usage = chunk.usage
+                            if not chunk.choices:
+                                continue
+                            choice = chunk.choices[0]
+                            content = getattr(choice.delta, "content", None)
+                            if self.last_finish_reason and (content or
+                                    choice.finish_reason not in (None, self.last_finish_reason)):
+                                raise LLMStreamInterrupted("provider sent data after a finish signal")
+                            if choice.finish_reason:
+                                self.last_finish_reason = choice.finish_reason
+                            if isinstance(content, str) and content and (parts or content.strip()):
+                                if not parts:
+                                    timer.reschedule(end)
+                                    phase = "stream"
+                                    if first_token_cb:
+                                        first_token_cb()
+                                parts.append(content)
+                else:
+                    choice = response.choices[0]
+                    self.last_usage = response.usage
+                    self.last_finish_reason = choice.finish_reason
+                    if isinstance(choice.message.content, str):
+                        parts.append(choice.message.content)
+                if loop.time() >= timer.when():
+                    raise TimeoutError
+        except asyncio.CancelledError:
+            checkpoint()
+            raise
+        except TimeoutError:
+            kind = "first_token_deadline" if first_end < end and not parts else deadline_kind
+            if kind == "job_deadline":
+                raise JobTimedOut("job deadline exceeded") from None
+            raise LLMTimeout(f"{phase}: {kind.replace('_', ' ')} exceeded", phase=phase, kind=kind,
+                             partial=bool(parts), cooldown=timing["dispatch"] is not None) from None
+        except (LLMUnavailable, JobCancelled, JobTimedOut):
+            raise
+        except Exception as exc:
+            raise _classify_provider_error(exc, phase, bool(parts)) from None
+        finally:
+            if handle is not None:
+                handle.cancel()
+        if self.last_finish_reason == "length":
+            raise LLMTruncated("output truncated by the token limit (finish_reason=length)")
+        if self.last_finish_reason != "stop":
+            raise LLMStreamInterrupted("provider response lacks a successful finish signal")
+        text = "".join(parts)
+        if not text.strip():
+            if streaming:
+                raise LLMStreamEmpty("stream completed without content deltas")
+            raise LLMPermanentError("provider returned no visible answer")
+        return text
 
     # -- JSON extraction ------------------------------------------------------
 
     @staticmethod
     def extract_complete_json(text: str) -> dict | None:
         """Decode an intact object for analysis; never repair incomplete JSON."""
-        start = text.find("{")
-        if start < 0:
-            return None
+        text = text.strip()
+        if text.startswith(("```json", "```")) and text.endswith("```"):
+            text = text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         try:
-            value, _ = json.JSONDecoder().raw_decode(text[start:])
+            value = json.loads(text)
         except (ValueError, TypeError):
             return None
         return value if isinstance(value, dict) else None

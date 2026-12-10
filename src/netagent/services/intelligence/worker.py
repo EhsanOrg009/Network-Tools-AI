@@ -8,13 +8,14 @@ from pydantic import ValidationError
 from netagent.agent.llm_client import (
     LLMBusy,
     LLMClient,
-    LLMStructuredUnsupported,
+    LLMTimeout,
     LLMTruncated,
     LLMUnavailable,
 )
 from netagent.schemas import AgentReport, Confidence
 from netagent.services.reporting import render_report_fa
 from netagent.services.ai_activity import ActivityTrace, traced_chat
+from netagent.services.job_control import JobCancelled, JobTimedOut
 from netagent.services.knowledge import retrieve_memories
 
 from .evidence import Diagnosis, Evidence
@@ -23,6 +24,11 @@ from .gate import ACTIVE, PROMPT_VERSION
 
 def recover(store, delay):
     with store.db.transaction():
+        for job in store.sql.execute(
+            "SELECT * FROM intel_analyses WHERE status='PROCESSING' AND dispatched=1"
+        ).fetchall():
+            finish(store, job, status="FAILED",
+                   error="Interrupted after dispatch: provider outcome unknown; manual retry available")
         store.sql.execute(
             """UPDATE intel_analyses SET status='DEFERRED',claim=NULL,next_retry=?,
                           error='interrupted before persistence' WHERE status='PROCESSING'""",
@@ -36,8 +42,8 @@ def provider_available(store):
             f"SELECT count(*) FROM intel_analyses WHERE status IN {ACTIVE}"
         ).fetchone()[0]
         store.sql.execute(
-            """UPDATE intel_analyses SET status='DEFERRED',provider_failures=0,attempts=0,provider_outage=0
-            WHERE id IN (SELECT id FROM intel_analyses WHERE status='FAILED' AND provider_outage=1 AND next_retry<=?
+            """UPDATE intel_analyses SET status='DEFERRED',recovery_used=1,provider_failures=0,attempts=0,provider_outage=0
+            WHERE id IN (SELECT id FROM intel_analyses WHERE status='FAILED' AND recovery_used=0 AND provider_outage=1 AND next_retry<=?
             AND (origin='manual' OR ?) ORDER BY next_retry,id LIMIT ?)""",
             (
                 store.clock(),
@@ -71,7 +77,7 @@ def claim(store, settings, model):
                 f"intel:{data['kind']}:{row['subject_id']}", data["src_ip"], "بررسی شواهد ثبت‌شده", data
             )
         store.sql.execute(
-            """UPDATE intel_analyses SET status='PROCESSING',claim=?,started_at=?,model=?,
+            """UPDATE intel_analyses SET status='PROCESSING',dispatched=0,claim=?,started_at=?,model=?,
                           attempts=attempts+1,error=NULL,investigation_id=? WHERE id=?""",
             (claim_id, now, model, inv, row["id"]),
         )
@@ -102,7 +108,7 @@ def messages(store, job, evidence, settings):
             strict_scope=True,
         )
     context = {
-        "evidence": evidence.model_dump(),
+        "evidence": evidence.model_dump(exclude_none=True),
         "previous_interpretation": old,
         "approved_memories": [
             {
@@ -138,14 +144,18 @@ def messages(store, job, evidence, settings):
         if len(body) <= budget:
             prompt[1]["content"] = body
             break
-        if len(context["evidence"]["samples"]) > 1:
-            context["evidence"]["samples"].pop()
-        elif len(context["evidence"]["groups"]) > 1:
-            context["evidence"]["groups"].pop()
+        # Optional interpretations and memories yield to direct witnesses.
+        mandatory = {evidence.first_alert, evidence.peak_alert, evidence.latest_alert, evidence.revision_alert}
+        samples = context["evidence"]["samples"]
+        optional = next((i for i in reversed(range(len(samples))) if samples[i]["alert_id"] not in mandatory), None)
+        if context["previous_interpretation"]:
+            context["previous_interpretation"] = None
         elif context["approved_memories"]:
             context["approved_memories"].pop()
-        elif context["previous_interpretation"]:
-            context["previous_interpretation"] = None
+        elif optional is not None and len(samples) > 1:
+            samples.pop(optional)
+        elif len(context["evidence"]["groups"]) > 1:
+            context["evidence"]["groups"].pop()
         else:
             raise ValueError("configured LLM input budget cannot fit minimum subject evidence")
     refs = {
@@ -212,10 +222,22 @@ def process(worker):
         store.db,
         task_type="event_intelligence",
         model=worker.llm.model,
-        refs=[{"subject_id": job["subject_id"], "intel_analysis_id": job["id"]}],
+        refs=[{"subject_id": job["subject_id"], "intel_analysis_id": job["id"],
+               "queue_wait_ms": round(max(0, job["started_at"]-job["created_at"])*1000),
+               "retry_count": job["attempts"]-1}],
         prompt_version=PROMPT_VERSION,
         context_summary=job["fingerprint"],
     )
+
+    def mark_dispatch():
+        with store.db.transaction():
+            updated = store.sql.execute(
+                "UPDATE intel_analyses SET dispatched=1 WHERE id=? AND claim=? AND status='PROCESSING'",
+                (job["id"], job["claim"]),
+            )
+            if not updated.rowcount:
+                raise RuntimeError("analysis claim superseded before dispatch")
+
     try:
         evidence = Evidence.model_validate_json(job["evidence"])
         prompt, refs = messages(store, job, evidence, settings)
@@ -232,7 +254,7 @@ def process(worker):
             else None
         )
         trace.mark("CONTEXT_PREPARED", context_summary=ActivityTrace.context_digest(refs))
-        raw = traced_chat(worker.llm, prompt, response_format=fmt, trace=trace)
+        raw = traced_chat(worker.llm, prompt, response_format=fmt, trace=trace, before_dispatch=mark_dispatch)
         parsed = LLMClient.extract_complete_json(raw)
         result = Diagnosis.model_validate(parsed)
         if not set(result.evidence_alert_ids) <= set(refs["alert_ids"]):
@@ -242,21 +264,21 @@ def process(worker):
             trace.complete(outcome_summary=result.summary)
         else:
             trace.fail("claim superseded before persistence")
-        worker._failure_streak = 0
     except Exception as exc:
         busy = isinstance(exc, LLMBusy)
-        outage = isinstance(exc, LLMUnavailable) and not isinstance(
-            exc, (LLMBusy, LLMStructuredUnsupported, LLMTruncated)
-        )
+        outage = type(exc) is LLMUnavailable
+        retryable = not isinstance(exc, (JobCancelled, JobTimedOut, LLMTruncated)) and getattr(exc, "retryable", True)
         # ValidationError text may echo untrusted prompt content. Store only field names and reasons.
         if isinstance(exc, ValidationError):
             error = "Invalid diagnosis: " + ", ".join(str(e["loc"]) for e in exc.errors()[:5])
         else:
             error = f"{type(exc).__name__}: {str(exc)[:240]}"
-        retry = min(600, settings.ai_analysis_poll_seconds * 2 ** min(job["attempts"], 7))
-        if isinstance(exc, LLMUnavailable):
+        retry = max(getattr(exc, "retry_after", 0), min(600, settings.ai_analysis_poll_seconds * 2 ** min(job["attempts"], 7)))
+        if isinstance(exc, LLMTimeout) and exc.cooldown:
             retry = max(retry, settings.llm_timeout_cooldown_seconds)
-        status = "DEFERRED" if busy or job["attempts"] < settings.ai_analysis_max_attempts else "FAILED"
+        if busy:
+            retry = max(retry, getattr(worker.llm, "cooldown_remaining", 0))
+        status = "DEFERRED" if busy or retryable and job["attempts"] < settings.ai_analysis_max_attempts else "FAILED"
         finish(
             store,
             job,
@@ -269,6 +291,5 @@ def process(worker):
         )
         if status == "DEFERRED":
             trace.deferred()
-        trace.fail(error)
-        worker._failure_streak = min(10, worker._failure_streak + 1)
+        trace.fail(error, timeout=isinstance(exc, (LLMTimeout, JobTimedOut)))
     return True

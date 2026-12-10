@@ -123,6 +123,31 @@ export interface ConsoleCommand {
   truncated?: boolean;
 }
 
+export interface SecurityScore {
+  score: number;
+  level: string;
+  tone: "ok" | "accent" | "warn" | "danger";
+  factors: string[];
+}
+
+export interface SystemTelemetry {
+  platform: string;
+  python_version: string;
+  memory_rss_mb: number;
+  disk: {
+    total_gb: number;
+    free_gb: number;
+    used_gb: number;
+    percent_used: number;
+  };
+  db_size_mb: number;
+  suricata: {
+    exists: boolean;
+    readable: boolean;
+    size_mb: number;
+  };
+}
+
 export interface Overview {
   agents: {
     total: number;
@@ -144,6 +169,8 @@ export interface Overview {
   console_sessions_active: number;
   trend_7d: { date: string; events: number; alerts: number; audit: number }[];
   recent_audit: AuditRow[];
+  security_score?: SecurityScore;
+  telemetry?: SystemTelemetry;
   generated_at: string;
 }
 
@@ -232,8 +259,9 @@ export interface Investigation {
   confidence: string | null;
   iterations: number | null;
   error: string | null;
-  report_text: string | null;
-  report_json: Record<string, unknown> | null;
-  evidence: Record<string, unknown>[] | null;
+  report_text?: string | null;
+  report_json?: Record<string, unknown> | null;
+  report?: Record<string, unknown> | null;
+  evidence?: Record<string, unknown> | Record<string, unknown>[] | null;
   [k: string]: unknown;
 }

@@ -46,6 +46,12 @@ class Settings(BaseSettings):
         populate_by_name=True,
     )
 
+    def public_llm_url(self) -> str:
+        from urllib.parse import urlsplit
+        url = urlsplit(self.llm_base_url)
+        path = url.path if url.path in ("", "/", "/v1", "/v1/") else "/…"
+        return url._replace(netloc=url.netloc.rsplit("@", 1)[-1], path=path, query="", fragment="").geturl()
+
     # --- HTTP server ---
     app_host: str = "127.0.0.1"
     app_port: int = 8000
@@ -71,6 +77,8 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("LLM_MODEL", "MSTY_MODEL"),
     )
     llm_timeout_seconds: float = Field(default=600.0, ge=1, le=1800)
+    # Visible-answer budget includes cold loading and internal reasoning.
+    llm_first_content_timeout_seconds: float = Field(default=420.0, ge=0.1, le=1800)
     llm_connect_timeout_seconds: float = Field(default=5.0, ge=0.1, le=30)
     llm_timeout_cooldown_seconds: float = Field(default=60.0, ge=1, le=1800)
     llm_max_output_tokens: int = 4096
@@ -137,6 +145,7 @@ class Settings(BaseSettings):
     max_tool_output_bytes: int = Field(default=64 * 1024, ge=1024)
     job_workers: int = Field(default=2, ge=1, le=8)
     job_queue_size: int = Field(default=32, ge=1, le=500)
+    job_queue_wait_seconds: float = Field(default=900, ge=1, le=7200)
     job_timeout_seconds: float = Field(default=900, ge=1, le=7200)
     job_shutdown_seconds: float = Field(default=5, ge=0, le=60)
 

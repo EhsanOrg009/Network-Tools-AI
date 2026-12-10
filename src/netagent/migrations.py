@@ -378,6 +378,26 @@ from netagent.services.intelligence.schema import migrate as _event_intelligence
 MIGRATIONS["014_event_intelligence"] = _event_intelligence
 
 
+MIGRATIONS["015_analysis_reliability"] = """
+    ALTER TABLE alert_analyses ADD COLUMN claim TEXT;
+    ALTER TABLE alert_analyses ADD COLUMN retry_blocked INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE alert_analyses ADD COLUMN recovery_used INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE alert_analyses ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE intel_analyses ADD COLUMN recovery_used INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE intel_analyses ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 0;
+    -- An older worker left no durable indication of how far its request got.
+    UPDATE alert_analyses SET dispatched=1 WHERE status='PROCESSING';
+    UPDATE intel_analyses SET dispatched=1 WHERE status='PROCESSING';
+    CREATE INDEX idx_analysis_finished ON alert_analyses(analyzed_at DESC);
+"""
+
+
+MIGRATIONS["016_dashboard_alert_queries"] = """
+    CREATE INDEX IF NOT EXISTS idx_alerts_severity_ts ON alerts(severity, ts_epoch);
+    CREATE INDEX IF NOT EXISTS idx_alerts_signature_details ON alerts(signature_id, signature, severity);
+"""
+
+
 MIGRATIONS["017_endpoint_task_delivery"] = """
     ALTER TABLE console_sessions ADD COLUMN error TEXT;
     ALTER TABLE agent_tasks ADD COLUMN duration_ms REAL;

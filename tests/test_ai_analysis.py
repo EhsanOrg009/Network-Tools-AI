@@ -111,8 +111,11 @@ def test_worker_failure_is_bounded_and_stored(db, settings):
     worker = AlertAnalysisWorker(db, settings, BadLLM())
     db.set_security_ai_auto(True, actor="test-admin")
     worker.enqueue_missing()
-    for _ in range(10):
-        worker.process_one()
+    for _ in range(settings.ai_analysis_max_attempts):
+        assert worker.process_one()
+        assert not worker.process_one()
+        db._conn.execute("UPDATE alert_analyses SET next_retry_epoch=0")
+        db._conn.commit()
     row = db.get_alert_analysis(alert_id)
     assert row["status"] == "FAILED"
     assert row["attempts"] == settings.ai_analysis_max_attempts

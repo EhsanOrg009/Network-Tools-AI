@@ -10,6 +10,10 @@ endpoint returns in one round-trip.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+import platform
+import shutil
 import time
 from typing import Any, Literal
 
@@ -17,6 +21,8 @@ from fastapi import APIRouter, Header, HTTPException, Path as ApiPath, Query, Re
 from fastapi.responses import JSONResponse
 
 from netagent.api.admin_routes import _ctx, _guard
+from netagent.config import Settings
+from netagent.database import Database
 
 router = APIRouter(prefix="/api/dashboard/v1", tags=["داشبورد مدیریتی"])
 
@@ -47,6 +53,117 @@ def _responses(description: str, example: Any) -> dict[int, Any]:
               "content": {"application/json": {"examples": _ERR_401}}},
         503: {"description": "API مدیر غیرفعال است.",
               "content": {"application/json": {"examples": _ERR_503}}},
+    }
+
+
+def _compute_security_score(
+    by_state: dict[str, int],
+    pending_total: int,
+    alerts_by_sev: list[dict[str, Any]],
+    settings: Settings,
+) -> dict[str, Any]:
+    score = 100
+    factors: list[str] = []
+
+    stale = by_state.get("stale", 0)
+    if stale > 0:
+        penalty = min(20, stale * 5)
+        score -= penalty
+        factors.append(f"{stale} عامل بدون ضربان حیات (-{penalty})")
+
+    if pending_total > 0:
+        penalty = min(10, pending_total * 2)
+        score -= penalty
+        factors.append(f"{pending_total} دستگاه جدید در انتظار تأیید ورود (-{penalty})")
+
+    sev1 = sum(item["count"] for item in alerts_by_sev if item.get("severity") == 1)
+    sev2 = sum(item["count"] for item in alerts_by_sev if item.get("severity") == 2)
+    if sev1 > 0:
+        penalty = min(35, sev1 * 7)
+        score -= penalty
+        factors.append(f"{sev1} هشدار با اولویت بحرانی (Severity 1) (-{penalty})")
+    if sev2 > 0:
+        penalty = min(20, sev2 * 2)
+        score -= penalty
+        factors.append(f"{sev2} هشدار با اولویت بالا (Severity 2) (-{penalty})")
+
+    eve_path = Path(settings.suricata_eve_path)
+    if not (eve_path.exists() and os.access(eve_path, os.R_OK)):
+        score -= 15
+        factors.append("فایل لاگ Suricata مستقیماً در دسترس نیست (-15)")
+
+    score = max(0, min(100, score))
+    if score >= 90:
+        level = "عالی"
+        tone = "ok"
+    elif score >= 75:
+        level = "پایدار"
+        tone = "accent"
+    elif score >= 50:
+        level = "نیازمند پایش"
+        tone = "warn"
+    else:
+        level = "بحرانی"
+        tone = "danger"
+
+    if not factors:
+        factors.append("همه شاخص‌های امنیتی و ارتباطات در وضعیت مطلوب هستند")
+
+    return {
+        "score": score,
+        "level": level,
+        "tone": tone,
+        "factors": factors,
+    }
+
+
+def _compute_system_telemetry(settings: Settings) -> dict[str, Any]:
+    disk_info: dict[str, Any] = {"total_gb": 0.0, "free_gb": 0.0, "percent_used": 0.0}
+    try:
+        total, used, free = shutil.disk_usage(settings.database_path.parent)
+        disk_info = {
+            "total_gb": round(total / (1024 ** 3), 1),
+            "free_gb": round(free / (1024 ** 3), 1),
+            "used_gb": round(used / (1024 ** 3), 1),
+            "percent_used": round((used / total) * 100, 1),
+        }
+    except Exception:
+        pass
+
+    db_size_mb = 0.0
+    try:
+        if settings.database_path.exists():
+            db_size_mb = round(settings.database_path.stat().st_size / (1024 * 1024), 2)
+    except Exception:
+        pass
+
+    suricata_info: dict[str, Any] = {"exists": False, "size_mb": 0.0, "readable": False}
+    try:
+        eve_path = Path(settings.suricata_eve_path)
+        if eve_path.exists():
+            suricata_info = {
+                "exists": True,
+                "readable": os.access(eve_path, os.R_OK),
+                "size_mb": round(eve_path.stat().st_size / (1024 * 1024), 2),
+            }
+    except Exception:
+        pass
+
+    rss_mb = 0.0
+    try:
+        import resource
+        rss_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        rss_mb = round(rss_kb / 1024, 1)
+    except Exception:
+        pass
+
+    return {
+        "platform": f"{platform.system()} {platform.release()}",
+        "python_version": platform.python_version(),
+        "memory_rss_mb": rss_mb,
+        "disk": disk_info,
+        "db_size_mb": db_size_mb,
+        "suricata": suricata_info,
     }
 
 
@@ -101,13 +218,14 @@ def overview(
     db, settings = _ctx(request)
 
     day_epoch = time.time() - 86400
-    _, alerts_24h = db.query_alerts(since_epoch=day_epoch, limit=1)
-    _, events_24h = db.query_events(since_epoch=day_epoch, limit=1)
-    stats = db.stats()
+    stats = db.dashboard_counts(day_epoch)
     by_state = db.agent_status_counts(stale_before_epoch=settings.agent_stale_threshold_epoch())
     inv_counts = db.investigation_status_counts()
     pending_requests, pending_total = db.list_enrollment_requests(status="PENDING_APPROVAL", limit=5)
-    recent_audit, _ = db.list_audit(limit=12)
+    recent_audit = db.dashboard_recent_audit(limit=12)
+    alerts_by_sev = db.alert_severity_counts()
+    sec_score = _compute_security_score(by_state, int(pending_total), alerts_by_sev, settings)
+    telemetry = _compute_system_telemetry(settings)
 
     return {
         "agents": {
@@ -116,21 +234,71 @@ def overview(
             "pending_requests": pending_requests[:5],
         },
         "hosts": stats["hosts"],
-        "events": {"total": stats["events"], "last_24h": events_24h},
+        "events": {"total": stats["events"], "last_24h": stats["events_24h"]},
         "alerts": {
             "total": stats["alerts"],
-            "last_24h": alerts_24h,
-            "by_severity": db.alert_severity_counts(),
+            "last_24h": stats["alerts_24h"],
+            "by_severity": alerts_by_sev,
         },
         "tasks": {"pending": stats.get("pending_tasks")},
         "investigations": inv_counts,
         "console_sessions_active": db.count_active_console_sessions(),
         "trend_7d": db.daily_activity_counts(days=7),
+        "recent_audit": recent_audit,
+        "security_score": sec_score,
+        "telemetry": telemetry,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+    }
+
+
+@router.get(
+    "/export-report",
+    summary="دریافت خروجی گزارش جامع وضعیت شبکه (JSON)",
+    description=(
+        "تولید خلاصه متنی و ساختاریافته از آخرین وضعیت شبکه، عامل‌ها، هشدارها و "
+        "لاگ‌های حسابرسی برای گزارش‌گیری و مستندسازی مدیران شبکه."
+    ),
+    responses=_responses("گزارش جامع وضعیت سامانه.", {"title": "گزارش جامع NetAgent"}),
+)
+def export_report(
+    request: Request,
+    authorization: str | None = Header(default=None, description="هدر Authorization: Bearer <ADMIN_API_TOKEN>"),
+    x_admin_actor: str | None = Header(default=None, description="برچسب مدیر"),
+) -> dict[str, Any]:
+    _guard(request, authorization, x_admin_actor)
+    db, settings = _ctx(request)
+
+    day_epoch = time.time() - 86400
+    stats = db.dashboard_counts(day_epoch)
+    by_state = db.agent_status_counts(stale_before_epoch=settings.agent_stale_threshold_epoch())
+    pending_total = db.count_enrollment_requests(status="PENDING_APPROVAL")
+    inv_counts = db.investigation_status_counts()
+    alerts_by_sev = db.alert_severity_counts()
+    recent_audit = db.dashboard_recent_audit(limit=30)
+    sec_score = _compute_security_score(by_state, int(pending_total), alerts_by_sev, settings)
+    telemetry = _compute_system_telemetry(settings)
+
+    return {
+        "title": "گزارش جامع وضعیت سامانه و شبکه NetAgent",
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+        "generated_by": x_admin_actor or "net-admin",
+        "security_posture": sec_score,
+        "telemetry": telemetry,
+        "summary": {
+            "agents": {**by_state, "pending_approval": int(pending_total)},
+            "hosts": stats["hosts"],
+            "events_total": stats["events"],
+            "events_last_24h": stats["events_24h"],
+            "alerts_total": stats["alerts"],
+            "alerts_last_24h": stats["alerts_24h"],
+            "alerts_by_severity": alerts_by_sev,
+            "investigations": inv_counts,
+            "console_sessions_active": db.count_active_console_sessions(),
+        },
         "recent_audit": [
             {k: r.get(k) for k in ("at", "actor", "action", "target", "outcome")}
             for r in recent_audit
         ],
-        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
     }
 
 
@@ -163,10 +331,10 @@ _SETTINGS_WHITELIST = (
     "enable_monitor", "monitor_interval_seconds",
     "suricata_eve_path",
     "llm_enabled", "llm_base_url", "llm_model", "llm_provider",
-    "llm_timeout_seconds", "llm_connect_timeout_seconds", "llm_timeout_cooldown_seconds",
+    "llm_timeout_seconds", "llm_first_content_timeout_seconds", "llm_connect_timeout_seconds", "llm_timeout_cooldown_seconds",
     "llm_max_output_tokens", "llm_max_input_chars", "llm_structured_outputs",
     "ai_analysis_enabled", "ai_analysis_backlog_limit", "ai_analysis_intake_limit", "ai_analysis_batch_size",
-    "job_workers", "job_queue_size", "job_timeout_seconds",
+    "job_workers", "job_queue_size", "job_queue_wait_seconds", "job_timeout_seconds",
     "allow_auto_registration", "enrollment_request_ttl_minutes",
     "max_pending_enrollment_requests", "registration_rate_limit_per_hour",
     "agent_heartbeat_interval_seconds", "agent_heartbeat_timeout_seconds",
@@ -212,6 +380,8 @@ def dashboard_settings(
         value = getattr(settings, key, None)
         if value is None:
             continue
+        if key == "llm_base_url":
+            value = settings.public_llm_url()
         out[key] = str(value) if not isinstance(value, (str, int, float, bool)) else value
     return out
 

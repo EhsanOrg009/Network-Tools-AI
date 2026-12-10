@@ -94,3 +94,6 @@ export const IconMenu = (p: P) => (
 export const IconChevron = (p: P) => (
   <Svg {...p}><path d="m14 6-6 6 6 6" /></Svg>
 );
+export const IconDownload = (p: P) => (
+  <Svg {...p}><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><path d="M7 10l5 5 5-5" /><path d="M12 15V3" /></Svg>
+);

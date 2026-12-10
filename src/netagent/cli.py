@@ -74,6 +74,8 @@ def _cmd_investigate(args: argparse.Namespace) -> int:
             run_ping=args.ping,
         )
     finally:
+        if llm is not None:
+            llm.close()
         db.close()
     print(record.get("report_text") or "گزارشی تولید نشد.")
     if record.get("status") == "failed":

@@ -14,10 +14,11 @@ from unittest.mock import patch
 import pytest
 
 from netagent.agent.llm_client import (
-    LLMClient, LLMStreamEmpty, LLMTruncated, LLMUnavailable,
+    LLMClient, LLMStreamEmpty, LLMTimeout, LLMTruncated, LLMUnavailable,
 )
 from netagent.services.ai_activity import ActivityTrace, traced_chat
 from netagent.services.ai_analysis import AlertAnalysisWorker, PROMPT_VERSION
+from tests.fake_completion import fake_completion
 from tests.test_ai_analysis import _seed_alert, FakeLLM
 from tests.conftest import ADMIN_TOKEN
 
@@ -145,7 +146,7 @@ def test_real_client_empty_stream_fallback_counts_two_provider_invocations(db, s
     create = Mock(side_effect=lambda **kwargs: iter([stream_end]) if kwargs["stream"] else plain)
     client = LLMClient.__new__(LLMClient)
     client._settings = settings
-    client._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    fake_completion(client, create)
     trace = ActivityTrace(db, task_type="alert_analysis", model="fake")
     assert traced_chat(client, [{"role": "user", "content": "test"}], trace=trace) == "fallback"
     trace.complete()
@@ -166,7 +167,7 @@ def test_busy_client_deferral_never_counts_an_unsent_provider_call(db, settings)
     create = Mock()
     client = LLMClient.__new__(LLMClient)
     client._settings = settings
-    client._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    fake_completion(client, create)
     client._ensure_runtime()
     client._generation_lock.acquire()
     trace = ActivityTrace(db, task_type="alert_analysis", model="fake")
@@ -200,28 +201,6 @@ def test_completion_only_usage_keeps_unknown_prompt_and_total_unknown(db):
 # -- traced chat / streaming ---------------------------------------------------
 
 
-class StreamFakeClient:
-    """Stands in for the OpenAI client to exercise LLMClient.chat_stream."""
-
-    def __init__(self, chunks, fail_stream=False):
-        self._chunks = chunks
-        self.chat = self  # duck-typed namespace: client.chat.completions...
-
-    class _Completions:
-        def __init__(self, outer):
-            self._outer = outer
-        def create(self, **kwargs):
-            assert kwargs.get("stream") is True
-            return self._outer._chunks
-
-    @property
-    def completions(self):
-        return self._Completions(self)
-
-    def __iter__(self):
-        return iter(self._chunks)
-
-
 def _chunk(content=None, finish=None):
     class C:
         def __init__(self, content, finish):
@@ -241,7 +220,7 @@ def test_chat_stream_collections_of_deltas_with_first_token():
     s = Settings()
     s.llm_max_output_tokens = 128
     client._settings = s
-    client._client = StreamFakeClient(chunks)
+    fake_completion(client, lambda **_: chunks)
     calls = []
     text = client.chat_stream(
         [{"role": "user", "content": "x"}], first_token_cb=lambda: calls.append(1)
@@ -252,13 +231,13 @@ def test_chat_stream_collections_of_deltas_with_first_token():
     # an unterminated stream (disconnect) is an error, not a complete answer
     client_broken = LLMClient.__new__(LLMClient)
     client_broken._settings = s
-    client_broken._client = StreamFakeClient(iter([_chunk(None), _chunk("نصف")]))
+    fake_completion(client_broken, lambda **_: iter([_chunk(None), _chunk("نصف")]))
     with pytest.raises(LLMUnavailable):
         client_broken.chat_stream([{"role": "user", "content": "x"}])
     # reasoning-only model → empty stream signals fallback, not success
     client2 = LLMClient.__new__(LLMClient)
     client2._settings = s
-    client2._client = StreamFakeClient(iter([_chunk(None), _chunk(None, "stop")]))
+    fake_completion(client2, lambda **_: iter([_chunk(None), _chunk(None, "stop")]))
     with pytest.raises(LLMStreamEmpty):
         client2.chat_stream([{"role": "user", "content": "x"}])
 
@@ -305,7 +284,7 @@ def test_traced_chat_records_truncated_stream_finish_in_trace(db):
     client.model = "fake"
     client.last_finish_reason = None
     client.last_usage = None
-    client._client = StreamFakeClient(iter([
+    fake_completion(client, lambda **_: iter([
         _chunk(None), _chunk("نصف "), _chunk("پاسخ"), _chunk(None, "length"),
     ]))
     with pytest.raises(LLMTruncated):
@@ -372,7 +351,7 @@ def test_worker_offline_llm_records_failure_not_success(db, settings):
     class Offline:
         model = "fake"
         def chat(self, messages):
-            raise LLMUnavailable("LLM request failed: APITimeoutError")
+            raise LLMTimeout("request: APITimeoutError")
 
     worker = AlertAnalysisWorker(db, settings, Offline())
     db.set_security_ai_auto(True, actor="test-admin")

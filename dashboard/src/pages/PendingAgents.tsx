@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import { api } from "../lib/api";
+import { usePolling } from "../lib/polling";
 import type { EnrollmentRequest } from "../lib/types";
 import { faNum, fmtDateTime, fmtAgo } from "../lib/format";
 import { Card, Dialog, EmptyState, ErrorState, SkeletonRows, StatCard, StatusPill, TechChip } from "../components/ui";
@@ -19,21 +20,22 @@ export default function PendingAgentsPage() {
   const [refreshKey, setRefresh] = useState(0);
   const toast = useToast();
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal: AbortSignal) => {
     try {
       setError(null);
       const [pending, decided] = await Promise.all([
-        api.get<{ items: EnrollmentRequest[] }>("/api/admin/v1/enrollment-requests?status=PENDING_APPROVAL&limit=200"),
-        api.get<{ items: EnrollmentRequest[] }>("/api/admin/v1/enrollment-requests?limit=50"),
+        api.get<{ items: EnrollmentRequest[] }>("/api/admin/v1/enrollment-requests?status=PENDING_APPROVAL&limit=200", { signal }),
+        api.get<{ items: EnrollmentRequest[] }>("/api/admin/v1/enrollment-requests?limit=50", { signal }),
       ]);
+      if (signal.aborted) return;
       setItems(pending.items);
       setHistory(decided.items.filter((r) => r.status !== "PENDING_APPROVAL"));
     } catch (e) {
-      setError(e instanceof Error ? e.message : "خطای ناشناخته");
+      if (!signal.aborted) setError(e instanceof Error ? e.message : "خطای ناشناخته");
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load, refreshKey]);
+  usePolling(load, 0, false, refreshKey);
 
   async function decide(req: EnrollmentRequest, reject: boolean) {
     setBusy(true);

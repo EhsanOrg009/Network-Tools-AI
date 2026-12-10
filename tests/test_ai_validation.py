@@ -209,6 +209,8 @@ def test_batch_unknown_and_duplicate_ids_skipped_not_attributed(db, settings):
     assert rows[good]["summary"] == "درست"  # first result wins, dup ignored
     # the alert without a real result was NOT lost and NOT misattributed
     other = [a for a in ids if a != good]
+    assert all(db.get_alert_analysis(aid)["status"] == "PENDING" for aid in other)
+    assert w.process_one()
     completed = [
         r for r in w.db.list_alert_analyses(status="COMPLETED")
         if r["alert_id"] in other

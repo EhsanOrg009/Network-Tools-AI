@@ -57,8 +57,7 @@ async function parseBody(res: Response): Promise<unknown> {
 
 interface RequestOptions { token?: string; signal?: AbortSignal }
 
-async function request<T>(method: string, path: string, body?: unknown, options?: RequestOptions,
-  token = options?.token ?? getToken()): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, options?: RequestOptions, token = options?.token ?? getToken()): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -88,54 +87,40 @@ async function request<T>(method: string, path: string, body?: unknown, options?
   return data as T;
 }
 
-interface Read {
-  result: Promise<unknown>;
-  controller: AbortController;
-  subscribers: number;
-}
-
-const reads = new Map<string, Read>();
+// Share only unsettled reads within one credential context. Each subscriber
+// can cancel independently, including StrictMode cleanup before dispatch.
+interface PendingRead { result: Promise<unknown>; controller: AbortController; readers: number }
+const pendingReads = new Map<string, PendingRead>();
 
 function get<T>(path: string, options?: RequestOptions): Promise<T> {
   const signal = options?.signal;
   if (signal?.aborted) return Promise.reject(signal.reason);
   const token = options?.token ?? getToken();
-  // Login probes must retain their independent 401 behavior.
-  const key = JSON.stringify([path, token, options?.token !== undefined]);
-  let entry = reads.get(key);
+  const key = JSON.stringify([options?.token === undefined, token, path]);
+  let entry = pendingReads.get(key);
   if (!entry) {
     const controller = new AbortController();
     const result = Promise.resolve().then(() => {
       controller.signal.throwIfAborted();
       return request<T>("GET", path, undefined, { ...options, signal: controller.signal }, token);
     }).finally(() => {
-      if (reads.get(key)?.controller === controller) reads.delete(key);
+      if (pendingReads.get(key)?.controller === controller) pendingReads.delete(key);
     });
-    entry = { result, controller, subscribers: 0 };
-    reads.set(key, entry);
+    entry = { result, controller, readers: 0 };
+    pendingReads.set(key, entry);
   }
-
-  const shared = entry;
-  shared.subscribers++;
+  const read = entry;
+  read.readers++;
   return new Promise<T>((resolve, reject) => {
-    const release = () => {
-      signal?.removeEventListener("abort", abort);
-      shared.subscribers--;
-    };
-    function abort() {
-      release();
-      if (shared.subscribers === 0 && reads.get(key) === shared) {
-        reads.delete(key);
-        shared.controller.abort();
+    const cancel = () => {
+      if (--read.readers === 0) {
+        if (pendingReads.get(key) === read) pendingReads.delete(key);
+        read.controller.abort();
       }
       reject(signal?.reason);
-    }
-    signal?.addEventListener("abort", abort, { once: true });
-    shared.result.then(value => {
-      if (!signal?.aborted) { release(); resolve(value as T); }
-    }, error => {
-      if (!signal?.aborted) { release(); reject(error); }
-    });
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    read.result.then(value => resolve(value as T), reject).finally(() => signal?.removeEventListener("abort", cancel));
   });
 }
 

@@ -144,9 +144,35 @@ def build_agent_telemetry_bundle(db: Database, metric_store: MetricStore, settin
         resources.sort(key=lambda row: (not row["resource_active"], row["stale"], row["name"], row["resource_id"]))
         return resources[:limit], len(resources) > limit
 
+    rate_since = max(start, now - 168 * 3600)
+    batched_rates: dict[int, float | None] | None = None
+    if hasattr(metric_store, "latest_counter_rates"):
+        counter_keys = {
+            "network.interface.rx_bytes", "network.interface.tx_bytes",
+            *(
+                ()
+                if traffic_only
+                else (
+                    "system.disk.io.read_bytes", "system.disk.io.write_bytes",
+                    "system.disk.io.read_ops_total", "system.disk.io.write_ops_total",
+                    "system.disk.io.busy_time_ms_total",
+                )
+            ),
+        }
+        candidate_ids = [
+            row["id"] for row in series
+            if row["metric_key"] in counter_keys and row.get("resource_name")
+        ]
+        batched_rates = metric_store.latest_counter_rates(
+            candidate_ids, since_epoch=rate_since, until_epoch=now
+        )
+
     def latest_rate(key, identifier):
+        if batched_rates is not None:
+            sid = series_ids.get((key, identifier))
+            return batched_rates.get(sid) if sid is not None else None
         rates = metric_store.query_counter_rates(metric_key=key, agent_id=agent_id, resource_name=identifier,
-                                                 since_epoch=start, until_epoch=now, points=2)
+                                                 since_epoch=rate_since, until_epoch=now, points=2)
         return rates[-1]["rate_per_sec"] if rates else None
 
     interface_fields = (("rx_bytes_total", "network.interface.rx_bytes"), ("tx_bytes_total", "network.interface.tx_bytes"),

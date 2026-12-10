@@ -238,7 +238,9 @@ def test_additive_migration_preserves_existing_evidence_and_jobs(tmp_path, monke
 
     path = tmp_path / "upgrade.sqlite"
     with monkeypatch.context() as mp:
-        mp.delitem(MIGRATIONS, "014_event_intelligence")
+        for version in sorted(MIGRATIONS):
+            if version >= "014":
+                mp.delitem(MIGRATIONS, version)
         old = Database(path)
         s = Stream(old)
         old.set_security_ai_auto(True, actor="fixture")
@@ -545,7 +547,7 @@ def test_retry_limits_provider_recovery_and_validation(stream, settings, bad):
         return '{"summary":' if bad == "truncated" else '{"summary":"incomplete"}'
 
     worker = AlertAnalysisWorker(stream.db, settings, FakeLLM(broken))
-    for _ in range(settings.ai_analysis_max_attempts):
+    for _ in range(1 if bad == "unsupported" else settings.ai_analysis_max_attempts):
         assert worker.process_one()
         row = stream.rows("intel_analyses")[0]
         assert row["result"] is None and row["error"]
@@ -590,6 +592,20 @@ def test_db_reopen_claim_token_blocks_stale_completion(stream, settings, kind):
         )
     finally:
         other.close()
+
+
+def test_restart_after_dispatch_terminates_linked_investigation(stream, settings):
+    stream.config()
+    stream.emit()
+    sid = stream.groups()[0]["id"]
+    jid = request_manual(stream.store, sid, "tester", str(uuid.uuid4()), True)
+    job = claim(stream.store, settings, "fixture")
+    with stream.db.transaction():
+        stream.store.sql.execute("UPDATE intel_analyses SET dispatched=1 WHERE id=?", (jid,))
+    recover(stream.store, 0)
+    assert claim(stream.store, settings, "fixture") is None
+    assert stream.rows("intel_analyses")[0]["status"] == "FAILED"
+    assert stream.db.get_investigation(job["investigation_id"])["status"] == "failed"
 
 
 def test_ageing_and_atomic_claim(stream, settings):

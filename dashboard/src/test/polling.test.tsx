@@ -27,3 +27,20 @@ it("refreshes once with live polling disabled", async () => {
   await act(async () => { vi.advanceTimersByTime(10000); });
   expect(load).toHaveBeenCalledTimes(1);
 });
+
+it("pauses hidden-page polling and performs a fresh read on return", async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const load = vi.fn(async () => {});
+  const {unmount} = renderHook(() => usePolling(load, 1000, true, 0));
+  try {
+    await act(async () => {});
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(load).toHaveBeenCalledTimes(1);
+    hidden.mockReturnValue(false);
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(load).toHaveBeenCalledTimes(2);
+  } finally { unmount(); hidden.mockRestore(); }
+});

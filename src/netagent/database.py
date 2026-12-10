@@ -8,6 +8,7 @@ in a thread pool.
 from __future__ import annotations
 
 import json
+import queue
 from contextlib import contextmanager
 import sqlite3
 import time
@@ -16,6 +17,9 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
+
+
+from netagent.api.performance import MeasuredConnection
 
 
 class AnalysisQueueFull(RuntimeError):
@@ -578,8 +582,8 @@ _LEGACY_ORPHAN_TABLES = (
 )
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+def _now_iso(timespec: str = "seconds") -> str:
+    return datetime.now(timezone.utc).isoformat(timespec=timespec)
 
 
 _TASK_SUMMARY_COLUMNS = (
@@ -603,8 +607,10 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._transaction_depth = 0
+        self._closed = False
+        self._read_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=4)
         self._conn = sqlite3.connect(
-            str(self.path), check_same_thread=False
+            str(self.path), check_same_thread=False, factory=MeasuredConnection
         )
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -687,6 +693,12 @@ class Database:
                 self._transaction_depth -= 1
 
     def close(self) -> None:
+        self._closed = True
+        while True:
+            try:
+                self._read_pool.get_nowait().close()
+            except queue.Empty:
+                break
         with self._lock:
             self._conn.close()
 
@@ -697,14 +709,32 @@ class Database:
             with self._lock:
                 yield self._conn
             return
-        connection = sqlite3.connect(self.path, timeout=2)
-        connection.row_factory = sqlite3.Row
         try:
-            connection.execute("PRAGMA query_only=ON")
-            connection.execute("BEGIN")
+            connection = self._read_pool.get_nowait()
+        except queue.Empty:
+            connection = sqlite3.connect(
+                self.path, timeout=2, check_same_thread=False, factory=MeasuredConnection
+            )
+            connection.row_factory = sqlite3.Row
+            sqlite3.Connection.execute(connection, "PRAGMA query_only=ON")
+        reusable = False
+        try:
+            sqlite3.Connection.execute(connection, "BEGIN")
             yield connection
+            reusable = True
         finally:
-            connection.close()
+            try:
+                if connection.in_transaction:
+                    sqlite3.Connection.execute(connection, "ROLLBACK")
+            except sqlite3.Error:
+                reusable = False
+            if reusable and not self._closed:
+                try:
+                    self._read_pool.put_nowait(connection)
+                except queue.Full:
+                    connection.close()
+            else:
+                connection.close()
 
     # -- meta ---------------------------------------------------------------
 
@@ -867,7 +897,7 @@ class Database:
                 from netagent.services.ai_analysis import analysis_priority
                 self._conn.execute(
                     "INSERT INTO ai_analysis_intake(alert_id, job_id, created_at, priority) VALUES(?,?,?,?)",
-                    (cur.lastrowid, uuid.uuid4().hex, _now_iso(), analysis_priority(alert)),
+                    (cur.lastrowid, uuid.uuid4().hex, _now_iso("microseconds"), analysis_priority(alert)),
                 )
             self._commit()
 
@@ -944,7 +974,11 @@ class Database:
             params.append(analysis_status)
         return ("WHERE " + " AND ".join(where) if where else ""), params
 
-    def query_alerts(
+    def query_alerts(self, **options) -> tuple[list[dict[str, Any]], int]:
+        rows, total, _ = self.query_alert_page(**options)
+        return rows, total
+
+    def query_alert_page(
         self,
         *,
         ip: str | None = None,
@@ -956,31 +990,43 @@ class Database:
         analysis_status: str | None = None,
         limit: int = 100,
         offset: int = 0,
-    ) -> tuple[list[dict[str, Any]], int]:
+        include_summary: bool = False,
+        compact: bool = False,
+    ) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
         cond, params = self._alert_filters(ip=ip, severity=severity, signature_id=signature_id,
                                           since_epoch=since_epoch, until_epoch=until_epoch,
                                           q=q, analysis_status=analysis_status)
+        columns = (
+            "id,event_id,ts,ts_epoch,flow_id,src_ip,src_port,dest_ip,dest_port,proto,app_proto,"
+            "signature,signature_id,signature_rev,category,severity,action" if compact else "*"
+        )
+        severity_counts = []
         with self._lock:
-            total = self._conn.execute(
-                f"SELECT COUNT(*) AS c FROM alerts {cond}", params
-            ).fetchone()["c"]
+            if include_summary:
+                severity_counts = [dict(row) for row in self._conn.execute(
+                    f"SELECT severity,COUNT(*) AS count FROM alerts {cond} GROUP BY severity ORDER BY severity",
+                    params,
+                )]
+                total = sum(row["count"] for row in severity_counts)
+            else:
+                total = self._conn.execute(f"SELECT COUNT(*) FROM alerts {cond}", params).fetchone()[0]
             rows = self._conn.execute(
                 f"""
-                SELECT * FROM alerts {cond}
+                SELECT {columns} FROM alerts {cond}
                 ORDER BY ts_epoch DESC, id DESC LIMIT ? OFFSET ?
                 """,
                 [*params, limit, offset],
             ).fetchall()
-        return [dict(r) for r in rows], int(total)
+        return [dict(r) for r in rows], int(total), severity_counts
 
-    def get_alert(self, alert_id: int) -> dict[str, Any] | None:
+    def get_alert(self, alert_id: int, *, include_raw: bool = True) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
-                """
+                f"""
                 SELECT a.*,
                        e.src_ip AS event_src_ip, e.dest_ip AS event_dest_ip,
-                       e.proto AS event_proto, e.app_proto AS event_app_proto,
-                       e.raw_json
+                       e.proto AS event_proto, e.app_proto AS event_app_proto
+                       {", e.raw_json" if include_raw else ""}
                 FROM alerts a JOIN events e ON e.id = a.event_id
                 WHERE a.id = ?
                 """,
@@ -1017,15 +1063,6 @@ class Database:
                 ORDER BY MAX(ts_epoch) DESC LIMIT ?
                 """,
                 [*params, limit],
-            ).fetchall()
-        return [dict(r) for r in rows]
-
-    def filtered_alert_severity_counts(self, **filters) -> list[dict[str, int]]:
-        cond, params = self._alert_filters(**filters)
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT severity,COUNT(*) AS count FROM alerts {cond} GROUP BY severity ORDER BY severity",
-                params,
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -1380,26 +1417,30 @@ class Database:
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            events = self._conn.execute("SELECT COUNT(*) AS c FROM events").fetchone()["c"]
-            alerts = self._conn.execute("SELECT COUNT(*) AS c FROM alerts").fetchone()["c"]
-            hosts = self._conn.execute("SELECT COUNT(*) AS c FROM hosts").fetchone()["c"]
-            invs = self._conn.execute("SELECT COUNT(*) AS c FROM investigations").fetchone()["c"]
-            agents = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM endpoint_agents WHERE status != 'revoked'"
-            ).fetchone()["c"]
-            tasks = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM agent_tasks WHERE status = 'pending'"
-            ).fetchone()["c"]
-        return {
-            "events": int(events),
-            "alerts": int(alerts),
-            "hosts": int(hosts),
-            "investigations": int(invs),
-            "agents": int(agents),
-            "pending_tasks": int(tasks),
-        }
+            row = self._conn.execute(
+                """
+                SELECT (SELECT COUNT(*) FROM events) AS events,
+                       (SELECT COUNT(*) FROM alerts) AS alerts,
+                       (SELECT COUNT(*) FROM hosts) AS hosts,
+                       (SELECT COUNT(*) FROM investigations) AS investigations,
+                       (SELECT COUNT(*) FROM endpoint_agents WHERE status != 'revoked') AS agents,
+                       (SELECT COUNT(*) FROM agent_tasks WHERE status = 'pending') AS pending_tasks
+                """
+            ).fetchone()
+        return {k: int(row[k]) for k in row.keys()}
 
     # -- dashboard aggregates (read-only) ------------------------------------
+
+    def dashboard_counts(self, since: float):
+        with self._lock:
+            return dict(self._conn.execute("""
+                SELECT (SELECT count(*) FROM events) AS events,
+                       (SELECT count(*) FROM events WHERE ts_epoch>=?) AS events_24h,
+                       (SELECT count(*) FROM alerts) AS alerts,
+                       (SELECT count(*) FROM alerts WHERE ts_epoch>=?) AS alerts_24h,
+                       (SELECT count(*) FROM hosts) AS hosts,
+                       (SELECT count(*) FROM agent_tasks WHERE status='pending') AS pending_tasks
+                """, (since, since)).fetchone())
 
     def agent_status_counts(self, *, stale_before_epoch: float) -> dict[str, int]:
         """Count every endpoint without loading credentials or paginated rows."""
@@ -1449,33 +1490,28 @@ class Database:
         with self._lock:
             epoch_now = datetime.now(timezone.utc).timestamp()
             day_start = int(epoch_now // 86400) * 86400 - (days - 1) * 86400
-            merged: dict[str, dict[str, int]] = {}
-            for table, column in (("events", "events"), ("alerts", "alerts")):
-                rows = self._conn.execute(
-                    f"""
-                    SELECT CAST((ts_epoch / 86400.0) AS INTEGER) * 86400 AS day_epoch,
-                           COUNT(*) AS c
-                    FROM {table} WHERE ts_epoch >= ?
-                    GROUP BY day_epoch
-                    """,
-                    (day_start,),
-                ).fetchall()
-                for r in rows:
-                    bucket = merged.setdefault(
-                        datetime.fromtimestamp(r["day_epoch"], timezone.utc)
-                        .date().isoformat(), {"events": 0, "alerts": 0, "audit": 0},
-                    )
-                    bucket[column] = int(r["c"])
+            # Each day is an index range. Avoid sorting all seven days of raw events into groups.
+            buckets = self._conn.execute("""
+                WITH RECURSIVE days(start) AS (
+                    SELECT ? UNION ALL SELECT start+86400 FROM days WHERE start+86400<=?
+                )
+                SELECT start,
+                    (SELECT count(*) FROM events WHERE ts_epoch>=start AND ts_epoch<start+86400) AS events,
+                    (SELECT count(*) FROM alerts WHERE ts_epoch>=start AND ts_epoch<start+86400) AS alerts
+                FROM days""", (day_start, epoch_now))
+            merged = {datetime.fromtimestamp(row["start"], timezone.utc).date().isoformat():
+                      {"events": row["events"], "alerts": row["alerts"], "audit": 0} for row in buckets}
+            audit_floor_iso = datetime.fromtimestamp(day_start - 86400, timezone.utc).date().isoformat()
             rows = self._conn.execute(
                 """
                 SELECT CAST((at_epoch / 86400.0) AS INTEGER) * 86400 AS day_epoch,
                        COUNT(*) AS c FROM (
                     SELECT CAST(strftime('%s', at) AS INTEGER) AS at_epoch
-                    FROM admin_audit WHERE at IS NOT NULL AND at != ''
+                    FROM admin_audit WHERE at >= ? AND at != ''
                 ) WHERE at_epoch >= ?
                 GROUP BY day_epoch
                 """,
-                (day_start,),
+                (audit_floor_iso, day_start),
             ).fetchall()
             for r in rows:
                 bucket = merged.setdefault(
@@ -1584,6 +1620,37 @@ class Database:
                 (limit, offset),
             ).fetchall()
         return [self._agent_row_to_dict(r) for r in rows]
+
+    def agent_directory(self, *, stale_before, include_revoked, search, state, platform,
+                        sort, descending, limit, offset):
+        # Match the public directory states. Column and direction come from closed sets.
+        state_expr = ("CASE WHEN status='revoked' THEN 'revoked' WHEN COALESCE(last_heartbeat_epoch,0)<? "
+                      "THEN 'stale' ELSE 'active' END")
+        fields = ("id,hostname,platform,agent_version,status,enrolled_at,revoked_at,last_heartbeat_at,"
+                  "last_heartbeat_epoch,heartbeat_interval,capabilities_json,claimed_ips_json,latest_inventory_at")
+        order = {"status": "CASE state WHEN 'active' THEN 0 WHEN 'stale' THEN 1 ELSE 2 END",
+                 "platform": "platform COLLATE NOCASE", "hostname": "hostname COLLATE NOCASE",
+                 "enrolled_at": "enrolled_at", "last_heartbeat_at": "last_heartbeat_epoch"}[sort]
+        where, params = ["1=1"], [stale_before]
+        if not include_revoked:
+            where.append("status != 'revoked'")
+        if state:
+            where.append("state=?")
+            params.append(state)
+        if platform:
+            where.append("instr(lower(platform),lower(?))>0")
+            params.append(platform)
+        if search:
+            where.append("(instr(lower(hostname),lower(?))>0 OR instr(lower(id),lower(?))>0 "
+                         "OR instr(lower(claimed_ips_json),lower(?))>0)")
+            params.extend([search] * 3)
+        source = f" FROM (SELECT {fields},{state_expr} AS state FROM endpoint_agents) WHERE " + " AND ".join(where)
+        with self._lock:
+            counts = self.agent_status_counts(stale_before_epoch=stale_before)
+            total = self._conn.execute("SELECT count(*)" + source, params).fetchone()[0]
+            rows = self._conn.execute("SELECT *" + source + f" ORDER BY {order} {'DESC' if descending else 'ASC'},"
+                                      " id LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
+        return [self._agent_row_to_dict(row) for row in rows], total, counts
 
     def agent_heartbeat(
         self,
@@ -2583,7 +2650,7 @@ class Database:
                     ).fetchall()
                     for row in rows:
                         self._conn.execute("INSERT INTO ai_analysis_intake(alert_id,job_id,created_at,priority) VALUES(?,?,?,?)",
-                                           (row["id"], uuid.uuid4().hex, _now_iso(), analysis_priority(dict(row))))
+                                           (row["id"], uuid.uuid4().hex, _now_iso("microseconds"), analysis_priority(dict(row))))
                     admitted = len(rows)
                 self.record_audit(actor=actor, action="ai_analysis.auto_mode", target="security",
                                   detail={"previous": old, "enabled": enabled, "backlog_policy": policy,
@@ -2604,7 +2671,7 @@ class Database:
             ).fetchall()
             for row in rows:
                 self.enqueue_alert_analysis(alert_id=row["alert_id"],
-                    fingerprint=alert_fingerprint(self.get_alert(row["alert_id"])),
+                    fingerprint=alert_fingerprint(self.get_alert(row["alert_id"], include_raw=False)),
                     priority=row["priority"], job_id=row["job_id"], origin="automatic",
                     created_at=row["created_at"])
                 self._conn.execute("DELETE FROM ai_analysis_intake WHERE alert_id=?", (row["alert_id"],))
@@ -2614,7 +2681,7 @@ class Database:
                                reanalyze: bool = False) -> dict[str, Any] | None:
         from netagent.services.ai_analysis import alert_fingerprint, analysis_priority
         with self.transaction():
-            alert = self.get_alert(alert_id)
+            alert = self.get_alert(alert_id, include_raw=False)
             if alert is None:
                 return None
             row = self.get_alert_analysis(alert_id)
@@ -2671,10 +2738,11 @@ class Database:
             error = self._conn.execute(
                 "SELECT error FROM alert_analyses WHERE error IS NOT NULL ORDER BY analyzed_at DESC LIMIT 1"
             ).fetchone()
-            paused = 0 if self.security_ai_auto_enabled() else self._conn.execute(
+            automatic = self.security_ai_auto_enabled()
+            paused = 0 if automatic else intake_count + self._conn.execute(
                 "SELECT COUNT(*) FROM alert_analyses WHERE origin!='manual' AND status='PENDING'"
-            ).fetchone()[0] + self._conn.execute("SELECT COUNT(*) FROM ai_analysis_intake").fetchone()[0]
-            return {"auto_enabled": self.security_ai_auto_enabled(), "counts": counts, "paused_automatic": paused,
+            ).fetchone()[0]
+            return {"auto_enabled": automatic, "counts": counts, "paused_automatic": paused,
                     "backlog_policy": self.get_meta("security_ai_backlog_policy") or "future_only",
                     "backlog_limit": int(self.get_meta("security_ai_backlog_limit") or "50"),
                     "intake_capacity": self.analysis_intake_limit,
@@ -2685,20 +2753,26 @@ class Database:
     def recover_processing_analyses(self, *, delay_seconds: float) -> None:
         with self.transaction():
             self._conn.execute(
-                "UPDATE alert_analyses SET status='PENDING', started_at=NULL, "
+                """UPDATE alert_analyses SET status='FAILED', retry_blocked=1, claim=NULL, analyzed_at=?,
+                       error='Interrupted after dispatch: provider outcome unknown; manual retry available'
+                   WHERE status='PROCESSING' AND dispatched=1""", (_now_iso(),))
+            self._conn.execute(
+                "UPDATE alert_analyses SET status='PENDING', started_at=NULL, claim=NULL, "
                 "error='Interrupted: server restarted before persistence', next_retry_epoch=? "
                 "WHERE status='PROCESSING'",
                 (datetime.now(timezone.utc).timestamp() + delay_seconds,),
             )
 
     def defer_alert_analysis(self, alert_id: int, *, error: str, delay_seconds: float,
-                             count_failure: bool = True, max_attempts: int = 3) -> None:
+                             count_failure: bool = True, max_attempts: int = 3, claim: str | None = None) -> None:
         with self.transaction():
-            self._conn.execute(
+            cur = self._conn.execute(
                 "UPDATE alert_analyses SET status='PENDING', error=?, provider_failures=provider_failures+?, "
-                "next_retry_epoch=?, analyzed_at=? WHERE alert_id=?",
-                (error[:500], int(count_failure), datetime.now(timezone.utc).timestamp() + delay_seconds, _now_iso(), alert_id),
+                "claim=NULL, next_retry_epoch=?, analyzed_at=? WHERE alert_id=? AND (? IS NULL OR claim=?)",
+                (error[:500], int(count_failure), time.time() + delay_seconds, _now_iso(), alert_id, claim, claim),
             )
+            if not cur.rowcount:
+                return
             self._conn.execute(
                 "UPDATE alert_analyses SET status='FAILED', attempts=? WHERE alert_id=? AND provider_failures>=?",
                 (max_attempts, alert_id, max_attempts),
@@ -2711,9 +2785,9 @@ class Database:
                 "SELECT COUNT(*) FROM alert_analyses WHERE status IN ('PENDING','PROCESSING')"
             ).fetchone()[0]
             self._conn.execute(
-                "UPDATE alert_analyses SET provider_failures=0, status='PENDING', attempts=0 WHERE alert_id IN ("
+                "UPDATE alert_analyses SET recovery_used=1, provider_failures=0, status='PENDING', attempts=0 WHERE alert_id IN ("
                 "SELECT alert_id FROM alert_analyses WHERE status='FAILED' AND provider_failures>=? "
-                "AND next_retry_epoch<=? AND error LIKE 'LLMUnavailable:%' AND (origin='manual' OR ?) ORDER BY created_at,alert_id LIMIT ?)",
+                "AND recovery_used=0 AND retry_blocked=0 AND next_retry_epoch<=? AND error LIKE 'LLMUnavailable:%' AND (origin='manual' OR ?) ORDER BY created_at,alert_id LIMIT ?)",
                 (max_attempts, datetime.now(timezone.utc).timestamp(), self.security_ai_auto_enabled(), max(0, capacity - active)),
             )
 
@@ -2752,34 +2826,11 @@ class Database:
                     alert_id, fingerprint, status, priority, created_at, job_id, origin
                 ) VALUES(?, ?, 'PENDING', ?, ?, ?, ?)
                 """,
-                (alert_id, fingerprint, priority, created_at or _now_iso(), job_id or uuid.uuid4().hex, origin),
+                (alert_id, fingerprint, priority, created_at or _now_iso("microseconds"), job_id or uuid.uuid4().hex, origin),
             )
             self._conn.execute("DELETE FROM ai_analysis_intake WHERE alert_id=?", (alert_id,))
             self._commit()
         return cur.rowcount > 0
-
-    @staticmethod
-    def _analysis_effective_order(
-        priority: int, created_at: str | None, now_epoch: float,
-        starvation_minutes: float,
-    ) -> float:
-        """Anti-starvation ordering key for queued analyses.
-
-        Lower is claimed sooner. Every full ``starvation_minutes`` of waiting
-        improves (reduces) one row's effective priority without a ceiling,
-        so old low-severity events eventually outrank fresh critical events.
-        """
-        boost = 0
-        if created_at:
-            try:
-                created = datetime.fromisoformat(created_at)
-                if created.tzinfo is None:
-                    created = created.replace(tzinfo=timezone.utc)
-                age_minutes = max(0.0, (now_epoch - created.timestamp()) / 60.0)
-                boost = int(age_minutes / max(1.0, starvation_minutes))
-            except (TypeError, ValueError):
-                boost = 0
-        return priority - boost
 
     def _analysis_candidates(
         self, max_attempts: int, steal_limit: int = 50, *, now_epoch: float,
@@ -2794,7 +2845,7 @@ class Database:
                    al.severity AS _severity
             FROM alert_analyses a LEFT JOIN alerts al ON al.id = a.alert_id
             WHERE (a.status = 'PENDING' OR (a.status = 'FAILED' AND a.attempts < ?))
-              AND a.next_retry_epoch <= ?
+              AND a.next_retry_epoch <= ? AND a.retry_blocked=0
               AND a.provider_failures < ?
               AND (a.origin = 'manual' OR ?)
             ORDER BY (a.priority - CAST(MAX(0, (? - unixepoch(a.created_at)) / ?) AS INTEGER)),
@@ -2814,40 +2865,9 @@ class Database:
         priority events are not starved by a continuous stream of new
         critical alerts. FAILED rows are retryable until ``max_attempts``.
         """
-        now_epoch = now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp()
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                rows = self._analysis_candidates(max_attempts, now_epoch=now_epoch,
-                                                 starvation_minutes=starvation_minutes)
-                if not rows:
-                    self._conn.execute("COMMIT")
-                    return None
-                now_iso = _now_iso()
-                best = None
-                best_key = None
-                for r in rows:
-                    key = self._analysis_effective_order(
-                        r["priority"], r["created_at"], now_epoch, starvation_minutes
-                    )
-                    if best_key is None or key < best_key:
-                        best, best_key = r, key
-                if best is None:
-                    self._conn.execute("COMMIT")
-                    return None
-                self._conn.execute(
-                    """
-                    UPDATE alert_analyses
-                    SET status = 'PROCESSING', started_at = ?
-                    WHERE alert_id = ?
-                    """,
-                    (now_iso, best["alert_id"]),
-                )
-                self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
-        return self.get_alert_analysis(best["alert_id"])
+        rows = self.claim_next_alert_analysis_batch(max_batch=1, max_attempts=max_attempts,
+                        now_epoch=now_epoch, starvation_minutes=starvation_minutes)
+        return rows[0] if rows else None
 
     def claim_next_alert_analysis_batch(
         self, *, max_batch: int = 5, max_attempts: int = 3,
@@ -2863,68 +2883,52 @@ class Database:
         exact single-alert path.
         """
         now_epoch = now_epoch if now_epoch is not None else datetime.now(timezone.utc).timestamp()
-        if max_batch <= 1:
-            row = self.claim_next_alert_analysis(
-                max_attempts=max_attempts, now_epoch=now_epoch,
-                starvation_minutes=starvation_minutes,
+        with self.transaction():
+            rows = self._analysis_candidates(max_attempts, now_epoch=now_epoch,
+                        starvation_minutes=starvation_minutes, steal_limit=1 if max_batch <= 1 else 50)
+            if not rows:
+                return []
+            lead = rows[0]
+            peers = [row for row in rows[1:]
+                     if row["_src_ip"] == lead["_src_ip"] and row["_signature_id"] == lead["_signature_id"]
+                     and row["_severity"] == lead["_severity"] and row["origin"] != "manual"
+                     and not row["batch_id"] and not lead["batch_id"]
+                     and lead["origin"] != "manual" and not row["provider_failures"] and not lead["provider_failures"]]
+            ids = [lead["alert_id"], *(row["alert_id"] for row in peers[:max(0, max_batch - 1)])]
+            marks = ",".join("?" for _ in ids)
+            claim = uuid.uuid4().hex
+            self._conn.execute(
+                f"UPDATE alert_analyses SET status='PROCESSING', dispatched=0, started_at=?, claim=?, batch_id=? "
+                f"WHERE alert_id IN ({marks})",
+                (_now_iso("microseconds"), claim, claim if len(ids) > 1 else None, *ids),
             )
-            return [row] if row else []
+            return [self._alert_analysis_row_to_dict(row, with_claim=True) for row in self._conn.execute(
+                f"SELECT * FROM alert_analyses WHERE alert_id IN ({marks}) ORDER BY alert_id", ids)]
+
+    def mark_alert_dispatch(self, ids: list[int], claim: str) -> None:
+        """Durably distinguish an untouched claim from an uncertain provider outcome on restart."""
+        marks = ",".join("?" for _ in ids)
+        with self.transaction():
+            updated = self._conn.execute(
+                f"UPDATE alert_analyses SET dispatched=1 WHERE status='PROCESSING' AND claim=? "
+                f"AND alert_id IN ({marks})", [claim, *ids])
+            if updated.rowcount != len(ids):
+                raise RuntimeError("analysis claim superseded before dispatch")
+
+    def analyses_for_alerts(self, ids: list[int]) -> list[dict[str, Any]]:
+        if not ids:
+            return []
+        marks = ",".join("?" for _ in ids)
         with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                rows = self._analysis_candidates(max_attempts, now_epoch=now_epoch,
-                                                 starvation_minutes=starvation_minutes)
-                if not rows:
-                    self._conn.execute("COMMIT")
-                    return []
-                # pick the batch lead with the fairness-aware order key
-                scored = sorted(
-                    rows, key=lambda r: self._analysis_effective_order(
-                        r["priority"], r["created_at"], now_epoch, starvation_minutes
-                    )
-                )
-                lead = scored[0]
-                peers = [
-                    r for r in scored[1:]
-                    if r["_src_ip"] == lead["_src_ip"]
-                    and r["_signature_id"] == lead["_signature_id"]
-                    and r["_severity"] == lead["_severity"]
-                    and r["origin"] != "manual" and lead["origin"] != "manual"
-                    # Persisted failures (including truncation/timeouts) retry
-                    # individually, also after restart, instead of repeating
-                    # the same oversized generation until its budget expires.
-                    and r["provider_failures"] == 0 and lead["provider_failures"] == 0
-                ][: max(0, max_batch - 1)]
-                chosen = [lead, *peers]
-                now_iso = _now_iso()
-                for i, r in enumerate(chosen):
-                    self._conn.execute(
-                        """
-                        UPDATE alert_analyses
-                        SET status = 'PROCESSING',
-                            started_at = ?,
-                            batch_id = ?
-                        WHERE alert_id = ?
-                        """,
-                        (now_iso, f"batch-{lead['alert_id']}-{now_iso}", r["alert_id"]),
-                    )
-                self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
-        ids = [r for r in chosen]
-        # re-read under the lock in a single sweep for consistent snapshots
-        out = []
-        with self._lock:
-            for r in ids:
-                row = self._conn.execute(
-                    "SELECT * FROM alert_analyses WHERE alert_id = ?", (r["alert_id"],)
-                ).fetchone()
-                if row:
-                    out.append(self._alert_analysis_row_to_dict(row))
-        # group order: keep the batch in rowid order for the prompt builder
-        out.sort(key=lambda d: d["alert_id"])
-        return out
+            found = {row["alert_id"]: self._alert_analysis_row_to_dict(row) for row in self._conn.execute(
+                f"SELECT * FROM alert_analyses WHERE alert_id IN ({marks})", ids)}
+            missing = [aid for aid in ids if aid not in found]
+            if missing:
+                pending = self._conn.execute(
+                    f"SELECT * FROM ai_analysis_intake WHERE alert_id IN ({','.join('?' for _ in missing)})", missing)
+                found.update((row["alert_id"], {**dict(row), "status": "PENDING", "origin": "automatic",
+                                                "attempts": 0}) for row in pending)
+        return [found[aid] for aid in ids if aid in found]
 
     def get_alert_analysis(self, alert_id: int) -> dict[str, Any] | None:
         with self._lock:
@@ -2937,8 +2941,13 @@ class Database:
             return {**dict(pending), "status": "PENDING", "origin": "automatic", "attempts": 0} if pending else None
 
     @staticmethod
-    def _alert_analysis_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    def _alert_analysis_row_to_dict(row: sqlite3.Row, *, with_claim: bool = False) -> dict[str, Any]:
         d = dict(row)
+        if not with_claim:
+            d.pop("claim", None)
+        d.pop("recovery_used", None)
+        d.pop("retry_blocked", None)
+        d.pop("dispatched", None)
         if d.get("evidence_json"):
             try:
                 d["evidence"] = json.loads(d.pop("evidence_json"))
@@ -2967,11 +2976,12 @@ class Database:
         self, alert_id: int, *, analysis: dict[str, Any], model: str,
         prompt_version: str, duration_ms: float | None = None,
         memories_used: list[str] | None = None,
-    ) -> None:
+        claim: str | None = None,
+    ) -> bool:
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """
-                UPDATE alert_analyses SET status = 'COMPLETED',
+                UPDATE alert_analyses SET status = 'COMPLETED', claim=NULL,
                        summary = ?, importance = ?, evidence_json = ?,
                        anomaly_likelihood = ?, confidence = ?, recommendation = ?,
                        model = ?, prompt_version = ?, error = NULL, next_retry_epoch=0, provider_failures=0,
@@ -2979,7 +2989,7 @@ class Database:
                        duration_ms = ?,
                        memories_json = ?,
                        analyzed_at = ?
-                WHERE alert_id = ?
+                WHERE alert_id = ? AND (? IS NULL OR claim=?)
                 """,
                 (
                     analysis.get("summary"),
@@ -2991,20 +3001,22 @@ class Database:
                     model, prompt_version,
                     duration_ms,
                     json.dumps((memories_used or []), ensure_ascii=False),
-                    _now_iso(), alert_id,
+                    _now_iso(), alert_id, claim, claim,
                 ),
             )
             self._commit()
+            return bool(cur.rowcount)
 
-    def fail_alert_analysis(self, alert_id: int, *, error: str) -> None:
+    def fail_alert_analysis(self, alert_id: int, *, error: str, claim: str | None = None,
+                            terminal: bool = False, delay_seconds: float = 0) -> None:
         with self._lock:
             self._conn.execute(
                 """
-                UPDATE alert_analyses SET status = 'FAILED', error = ?,
+                UPDATE alert_analyses SET status = 'FAILED', error = ?, claim=NULL, retry_blocked=?, next_retry_epoch=?,
                        attempts = attempts + 1, analyzed_at = ?
-                WHERE alert_id = ?
+                WHERE alert_id = ? AND (? IS NULL OR claim=?)
                 """,
-                (error[:500], _now_iso(), alert_id),
+                (error[:500], int(terminal), time.time()+delay_seconds, _now_iso(), alert_id, claim, claim),
             )
             self._commit()
 
@@ -3026,10 +3038,10 @@ class Database:
                        anomaly_likelihood = NULL, confidence = NULL, recommendation = NULL,
                        model = NULL, prompt_version = NULL, duration_ms = NULL,
                        analyzed_at = NULL, memories_json = '[]',
-                       job_id=?, next_retry_epoch=0, provider_failures=0, created_at=?
+                       job_id=?, claim=NULL, retry_blocked=0, recovery_used=0, next_retry_epoch=0, provider_failures=0, created_at=?
                 WHERE alert_id = ?
                 """,
-                (uuid.uuid4().hex, _now_iso(), alert_id),
+                (uuid.uuid4().hex, _now_iso("microseconds"), alert_id),
             )
             self._commit()
         return cur.rowcount > 0
@@ -3193,8 +3205,8 @@ class Database:
                 )
             if stage == "SENT_TO_LLM":
                 self._conn.execute(
-                    "UPDATE ai_activity SET sent_at = ? WHERE request_id = ?",
-                    (now, request_id),
+                    "UPDATE ai_activity SET sent_at = ?, streaming = COALESCE(?, streaming) WHERE request_id = ?",
+                    (now, None if streaming is None else int(streaming), request_id),
                 )
             elif stage == "FIRST_TOKEN_RECEIVED":
                 self._conn.execute(
@@ -3273,6 +3285,26 @@ class Database:
             self._commit()
         self.prune_ai_activity()
 
+    def interrupt_ai_activity(self) -> None:
+        """Reconcile open traces on process startup. The actual time of interruption is unknown."""
+        error = "Interrupted: server restarted before completion"
+        now = _now_iso()
+        with self.transaction():
+            counts = self._conn.execute(
+                "SELECT task_type,count(*) FROM ai_activity WHERE status='RUNNING' GROUP BY task_type"
+            ).fetchall()
+            for task_type, count in counts:
+                self._record_ai_observability(task_type, failures=count)
+            self._conn.execute(
+                "UPDATE ai_activity SET status='FAILED', error=?, final_at=? WHERE status='RUNNING'", (error, now))
+            self._conn.execute(
+                "UPDATE ai_questions SET status='FAILED', error=?, answered_at=? WHERE status='PENDING'", (error, now))
+            # Intelligence-owned investigations are reconciled with their durable job and its claim.
+            self._conn.execute(
+                """UPDATE investigations SET status='failed', error=?, finished_at=? WHERE status='running'
+                AND NOT EXISTS (SELECT 1 FROM intel_analyses WHERE investigation_id=investigations.id)""",
+                (error, now))
+
     @staticmethod
     def _activity_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
@@ -3295,7 +3327,7 @@ class Database:
         return self._activity_row_to_dict(row) if row else None
 
     def list_ai_activity(
-        self, *, task_type: str | None = None, status: str | None = None,
+        self, *, compact: bool = False, task_type: str | None = None, status: str | None = None,
         limit: int = 100, offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
         where: list[str] = []
@@ -3307,13 +3339,15 @@ class Database:
             where.append("status = ?")
             params.append(status)
         cond = ("WHERE " + " AND ".join(where)) if where else ""
+        fields = ("request_id,task_type,ref_json,model,prompt_version,status,created_at,duration_ms,"
+                  "outcome_summary,error" if compact else "*")
         with self._lock:
             total = self._conn.execute(
                 f"SELECT COUNT(*) AS c FROM ai_activity {cond}", params
             ).fetchone()["c"]
             rows = self._conn.execute(
                 f"""
-                SELECT * FROM ai_activity {cond}
+                SELECT {fields} FROM ai_activity {cond}
                 ORDER BY created_epoch DESC, id DESC LIMIT ? OFFSET ?
                 """,
                 [*params, limit, offset],
@@ -3361,6 +3395,34 @@ class Database:
             "last_error": dict(last_error) if last_error else None,
             "recent_errors": recent_errors,
         }
+
+    def queue_metrics(self):
+        """Current durable depths and timings from at most 100 existing trace rows."""
+        with self._lock:
+            rows = self._conn.execute("""
+                SELECT 'alerts' AS queue, status, count(*) AS n FROM alert_analyses GROUP BY status
+                UNION ALL SELECT 'alerts','PENDING',count(*) FROM ai_analysis_intake
+                UNION ALL SELECT 'intelligence',status,count(*) FROM intel_analyses GROUP BY status
+                UNION ALL SELECT 'jobs',status,count(*) FROM background_jobs GROUP BY status""")
+            states = {"alerts": {}, "intelligence": {}, "jobs": {}}
+            for queue, status, n in rows:
+                states[queue][status] = states[queue].get(status, 0) + n
+            timing = self._conn.execute("""
+                WITH recent AS (SELECT ref_json,duration_ms FROM ai_activity
+                                WHERE task_type IN ('alert_analysis','alert_analysis_batch','event_intelligence')
+                                ORDER BY id DESC LIMIT 100),
+                waits AS (SELECT json_extract(r.value,'$.queue_wait_ms') AS ms FROM recent,
+                          json_each(CASE WHEN json_valid(ref_json) THEN ref_json ELSE '[]' END) r
+                          WHERE r.type='object'),
+                recent_jobs AS (SELECT created_at,started_at,finished_at FROM background_jobs ORDER BY rowid DESC LIMIT 100)
+                SELECT (SELECT avg(ms) FROM waits), (SELECT count(ms) FROM waits), avg(duration_ms),
+                       (SELECT avg(started_at-created_at)*1000 FROM recent_jobs),
+                       (SELECT avg(finished_at-started_at)*1000 FROM recent_jobs)
+                FROM recent""").fetchone()
+        return {"alert_analysis_pending_and_running": sum(states["alerts"].get(s, 0) for s in ("PENDING","PROCESSING")),
+                "states": states, "avg_queue_wait_ms": timing[0], "queue_wait_samples": timing[1],
+                "avg_execution_ms": timing[2],
+                "jobs_avg_queue_wait_ms": timing[3], "jobs_avg_execution_ms": timing[4]}
 
     def prune_ai_activity(self, keep: int = 1000, *, batch_size: int = 500, max_batches: int = 1) -> int:
         """Bound operational trace history; live/referenced/security traces survive."""
@@ -3956,12 +4018,15 @@ class Database:
         return d
 
     def list_audit(
-        self, *, action: str | None = None, limit: int = 100, offset: int = 0
+        self, *, action: str | None = None, target_contains: str | None = None, limit: int = 100, offset: int = 0
     ) -> tuple[list[dict[str, Any]], int]:
         cond, params = "", []
         if action:
             cond = "WHERE action = ?"
             params.append(action)
+        if target_contains:
+            cond += (" AND " if cond else "WHERE ") + "instr(target, ?) > 0"
+            params.append(target_contains)
         with self._lock:
             total = self._conn.execute(
                 f"SELECT COUNT(*) AS c FROM admin_audit {cond}", params
@@ -3980,6 +4045,13 @@ class Database:
                     d.pop("detail_json", None)
             out.append(d)
         return out, int(total)
+
+    def dashboard_recent_audit(self, limit: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT at, actor, action, target, outcome FROM admin_audit ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     # =========================================================================
     # Interactive Python console (v3): sessions and commands
@@ -4337,33 +4409,42 @@ class Database:
             value = self.get_meta("observability:duplicates_skipped")
             return int(value) if value is not None else 0
 
-    def _semantic_alert_frequencies(self, since_epoch: float, until_epoch: float) -> list[dict[str, Any]]:
+    @staticmethod
+    def _semantic_alert_frequencies(connection, since_epoch: float, until_epoch: float) -> list[dict[str, Any]]:
         """Read-only repetition measurements; no event is merged or gated."""
-        rows = self._conn.execute(
-            "SELECT signature_id, src_ip, severity, COUNT(*) AS alert_count FROM alerts "
-            "WHERE ts_epoch>=? AND ts_epoch<=? GROUP BY signature_id, src_ip, severity "
-            "HAVING COUNT(*)>1 ORDER BY alert_count DESC, signature_id, src_ip LIMIT 20",
-            (since_epoch, until_epoch),
-        ).fetchall()
-        groups = []
-        for row in rows:
-            activity = self._conn.execute("""
-                SELECT COUNT(*) AS attempts,
-                       SUM((SELECT COUNT(*) FROM json_each(CASE WHEN json_valid(a.timeline_json) THEN a.timeline_json ELSE '[]' END) t
-                            WHERE json_extract(CASE WHEN t.type='object' THEN t.value ELSE '{}' END, '$.stage')='MODEL_CALL_STARTED')) AS calls
-                FROM ai_activity a WHERE a.created_epoch>=? AND EXISTS (
-                    SELECT 1 FROM json_each(CASE WHEN json_valid(a.ref_json) THEN a.ref_json ELSE '[]' END) r
-                    JOIN alerts al ON al.id=COALESCE(
-                        json_extract(CASE WHEN r.type='object' THEN r.value ELSE '{}' END, '$.alert_id'),
-                        CASE WHEN json_extract(CASE WHEN r.type='object' THEN r.value ELSE '{}' END, '$.type')='alert'
-                             THEN json_extract(CASE WHEN r.type='object' THEN r.value ELSE '{}' END, '$.id') END)
-                    WHERE al.signature_id IS ? AND al.src_ip IS ? AND al.severity IS ?
-                      AND al.ts_epoch>=? AND al.ts_epoch<=?
-                )
-            """, (since_epoch, row["signature_id"], row["src_ip"], row["severity"], since_epoch, until_epoch)).fetchone()
-            groups.append({**dict(row), "retained_analysis_activities": int(activity["attempts"]),
-                           "model_calls_recorded": int(activity["calls"] or 0)})
-        return groups
+        rows = connection.execute("""
+            WITH groups AS (
+                SELECT signature_id,src_ip,severity,count(*) AS alert_count FROM alerts
+                WHERE ts_epoch BETWEEN :start AND :end GROUP BY signature_id,src_ip,severity
+                HAVING count(*)>1 ORDER BY alert_count DESC,signature_id,src_ip LIMIT 20
+            ), matches AS (
+                SELECT DISTINCT a.id,g.signature_id,g.src_ip,g.severity
+                FROM ai_activity a
+                JOIN json_each(CASE WHEN json_valid(a.ref_json) THEN a.ref_json ELSE '[]' END) r
+                JOIN alerts al ON al.id=CASE WHEN r.type='object' THEN COALESCE(
+                    json_extract(r.value,'$.alert_id'), CASE WHEN json_extract(r.value,'$.type')='alert'
+                    THEN json_extract(r.value,'$.id') END) END
+                JOIN groups g ON al.signature_id IS g.signature_id AND al.src_ip IS g.src_ip AND al.severity IS g.severity
+                WHERE a.created_epoch>=:start AND al.ts_epoch BETWEEN :start AND :end
+            ), counts AS (
+                SELECT m.signature_id,m.src_ip,m.severity,count(*) AS attempts,
+                    sum((SELECT count(*) FROM json_each(CASE WHEN json_valid(a.timeline_json)
+                         THEN a.timeline_json ELSE '[]' END) t
+                         WHERE CASE WHEN t.type='object' THEN json_extract(t.value,'$.stage') END='MODEL_CALL_STARTED')) AS calls
+                FROM matches m JOIN ai_activity a ON a.id=m.id GROUP BY m.signature_id,m.src_ip,m.severity
+            )
+            SELECT g.*,coalesce(c.attempts,0) AS retained_analysis_activities,coalesce(c.calls,0) AS model_calls_recorded
+            FROM groups g LEFT JOIN counts c ON c.signature_id IS g.signature_id AND c.src_ip IS g.src_ip
+                AND c.severity IS g.severity
+            ORDER BY g.alert_count DESC,g.signature_id,g.src_ip""", {"start": since_epoch, "end": until_epoch})
+        return [dict(row) for row in rows]
+
+    @contextmanager
+    def _event_stats_snapshot(self):
+        # Keep the history scan out of the shared writer's queue. All stats
+        # in a response still come from one SQLite snapshot.
+        with self.read_connection() as reader:
+            yield reader
 
     def get_event_observability_stats(self, *, max_attempts: int = 3) -> dict[str, Any]:
         now_epoch = datetime.now(timezone.utc).timestamp()
@@ -4371,13 +4452,13 @@ class Database:
         this_hour = datetime.fromtimestamp(now_epoch, timezone.utc).replace(minute=0, second=0, microsecond=0)
         frequency_start = this_hour - timedelta(hours=23)
 
-        with self._lock:
-            event_hours = {row["hour"]: int(row["c"]) for row in self._conn.execute(
+        with self._event_stats_snapshot() as reader:
+            event_hours = {row["hour"]: int(row["c"]) for row in reader.execute(
                 "SELECT strftime('%Y-%m-%dT%H:00:00Z', ts_epoch, 'unixepoch') AS hour, COUNT(*) AS c "
                 "FROM events WHERE ts_epoch>=? AND ts_epoch<=? GROUP BY hour",
                 (frequency_start.timestamp(), now_epoch),
             )}
-            alert_hours = {row["hour"]: int(row["c"]) for row in self._conn.execute(
+            alert_hours = {row["hour"]: int(row["c"]) for row in reader.execute(
                 "SELECT strftime('%Y-%m-%dT%H:00:00Z', ts_epoch, 'unixepoch') AS hour, COUNT(*) AS c "
                 "FROM alerts WHERE ts_epoch>=? AND ts_epoch<=? GROUP BY hour",
                 (frequency_start.timestamp(), now_epoch),
@@ -4387,26 +4468,26 @@ class Database:
                 bucket = (frequency_start + timedelta(hours=index)).strftime("%Y-%m-%dT%H:00:00Z")
                 frequency.append({"bucket_hour": bucket, "events": event_hours.get(bucket, 0), "alerts": alert_hours.get(bucket, 0)})
             # Events
-            ev_total = int(self._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
-            ev_24h = int(self._conn.execute(
+            ev_24h = int(reader.execute(
                 "SELECT COUNT(*) FROM events WHERE ts_epoch >= ? AND ts_epoch <= ?", (day_epoch, now_epoch)
             ).fetchone()[0])
-            type_rows = self._conn.execute(
+            type_rows = reader.execute(
                 "SELECT event_type, COUNT(*) AS c FROM events GROUP BY event_type ORDER BY c DESC"
             ).fetchall()
+            ev_total = sum(row["c"] for row in type_rows)
             ev_by_type = {r["event_type"] or "unknown": int(r["c"]) for r in type_rows}
 
             # Alerts
-            al_total = int(self._conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0])
-            al_24h = int(self._conn.execute(
+            al_24h = int(reader.execute(
                 "SELECT COUNT(*) FROM alerts WHERE ts_epoch >= ? AND ts_epoch <= ?", (day_epoch, now_epoch)
             ).fetchone()[0])
-            sev_rows = self._conn.execute(
+            sev_rows = reader.execute(
                 "SELECT severity, COUNT(*) AS c FROM alerts GROUP BY severity ORDER BY severity ASC"
             ).fetchall()
+            al_total = sum(row["c"] for row in sev_rows)
             al_by_sev = {int(r["severity"] or 0): int(r["c"]) for r in sev_rows}
 
-            sig_rows = self._conn.execute(
+            sig_rows = reader.execute(
                 """
                 SELECT signature_id, signature, severity, COUNT(*) AS c
                 FROM alerts
@@ -4424,29 +4505,31 @@ class Database:
                 for r in sig_rows
             ]
             by_signature = {str(row["signature_id"]) if row["signature_id"] is not None else "unknown": int(row["c"])
-                            for row in self._conn.execute("SELECT signature_id, COUNT(*) AS c FROM alerts GROUP BY signature_id")}
-            semantic_groups = self._semantic_alert_frequencies(day_epoch, now_epoch)
+                            for row in reader.execute("SELECT signature_id, COUNT(*) AS c FROM alerts GROUP BY signature_id")}
+            semantic_groups = self._semantic_alert_frequencies(reader, day_epoch, now_epoch)
 
             # Ingestion & Duplicates
-            ingest_totals = {short: int(self.get_meta(f"observability:{name}") or 0) for short, name in (
+            counters = dict(reader.execute(
+                "SELECT key,value FROM meta WHERE key GLOB 'observability:*' OR key GLOB 'ai_observability:*'"))
+            ingest_totals = {short: int(counters.get(f"observability:{name}") or 0) for short, name in (
                 ("ing", "events_ingested"), ("dup", "duplicates_skipped"),
                 ("mal", "malformed_skipped"), ("alt", "alerts_created"),
             )}
             recent_hourly = [
-                dict(r) for r in self._conn.execute(
+                dict(r) for r in reader.execute(
                     "SELECT * FROM event_ingestion_stats WHERE bucket_hour>=? ORDER BY bucket_hour DESC LIMIT 24",
                     (frequency_start.strftime("%Y-%m-%dT%H:00:00Z"),),
                 ).fetchall()
             ]
 
             # AI Activity
-            ai_calls = int(self._conn.execute("SELECT COUNT(*) FROM ai_activity").fetchone()[0])
-            ai_status_rows = self._conn.execute(
+            ai_status_rows = reader.execute(
                 "SELECT status, COUNT(*) AS c FROM ai_activity GROUP BY status"
             ).fetchall()
+            ai_calls = sum(row["c"] for row in ai_status_rows)
             ai_by_status = {r["status"]: int(r["c"]) for r in ai_status_rows}
 
-            token_row = self._conn.execute(
+            token_row = reader.execute(
                 """
                 SELECT COALESCE(SUM(prompt_tokens), 0) AS p_tokens,
                        COALESCE(SUM(completion_tokens), 0) AS c_tokens,
@@ -4456,33 +4539,33 @@ class Database:
                 FROM ai_activity
                 """
             ).fetchone()
-            by_mode = {mode: {name: float(self.get_meta(f"ai_observability:{mode}:{name}") or 0) if name == "duration_ms"
-                              else int(self.get_meta(f"ai_observability:{mode}:{name}") or 0)
+            by_mode = {mode: {name: float(counters.get(f"ai_observability:{mode}:{name}") or 0) if name == "duration_ms"
+                              else int(counters.get(f"ai_observability:{mode}:{name}") or 0)
                               for name in self._AI_STATS_FIELDS} for mode in ("single", "batch", "other")}
             ai_totals = {name: sum(mode[name] for mode in by_mode.values()) for name in self._AI_STATS_FIELDS}
             analysis_totals = {name: by_mode["single"][name] + by_mode["batch"][name] for name in self._AI_STATS_FIELDS}
-            ai_recent = [dict(row) for row in self._conn.execute(
+            ai_recent = [dict(row) for row in reader.execute(
                 "SELECT * FROM ai_observability_stats WHERE bucket_hour>=? ORDER BY bucket_hour DESC, mode LIMIT 72",
                 (frequency_start.strftime("%Y-%m-%dT%H:00:00Z"),),
             )]
 
             # AI Analyses Queue Health
-            anal_status_rows = self._conn.execute(
+            anal_status_rows = reader.execute(
                 "SELECT status, COUNT(*) AS c FROM alert_analyses GROUP BY status"
             ).fetchall()
             anal_by_status = {r["status"]: int(r["c"]) for r in anal_status_rows}
-            intake_depth = int(self._conn.execute("SELECT COUNT(*) FROM ai_analysis_intake").fetchone()[0])
-            retry_depth = int(self._conn.execute(
-                "SELECT COUNT(*) FROM alert_analyses WHERE status='FAILED' AND attempts<? AND provider_failures<?",
+            intake_depth = int(reader.execute("SELECT COUNT(*) FROM ai_analysis_intake").fetchone()[0])
+            retry_depth = int(reader.execute(
+                "SELECT COUNT(*) FROM alert_analyses WHERE status='FAILED' AND retry_blocked=0 AND attempts<? AND provider_failures<?",
                 (max_attempts, max_attempts),
             ).fetchone()[0])
             queue_depth = anal_by_status.get("PENDING", 0) + intake_depth + retry_depth
 
-            oldest_pending_row = self._conn.execute(
+            oldest_pending_row = reader.execute(
                 """
                 SELECT created_at FROM (
                     SELECT created_at FROM alert_analyses WHERE status='PENDING' OR
-                        (status='FAILED' AND attempts<? AND provider_failures<?)
+                        (status='FAILED' AND retry_blocked=0 AND attempts<? AND provider_failures<?)
                     UNION ALL SELECT created_at FROM ai_analysis_intake
                 )
                 ORDER BY created_at ASC LIMIT 1
@@ -4498,10 +4581,10 @@ class Database:
                 except ValueError:
                     pass
 
-            batch_count = int(self._conn.execute(
+            batch_count = int(reader.execute(
                 "SELECT COUNT(DISTINCT batch_id) FROM alert_analyses WHERE batch_id IS NOT NULL"
             ).fetchone()[0])
-            single_count = int(self._conn.execute(
+            single_count = int(reader.execute(
                 "SELECT COUNT(*) FROM alert_analyses WHERE batch_id IS NULL"
             ).fetchone()[0])
 
@@ -4528,12 +4611,12 @@ class Database:
                 "lifetime_malformed_skipped": int(ingest_totals["mal"]),
                 "lifetime_alerts_created": int(ingest_totals["alt"]),
                 "recent_hourly": recent_hourly,
-                "tracking_started_at": self.get_meta("observability:started_at"),
+                "tracking_started_at": counters.get("observability:started_at"),
                 "bucket_retention_hours": self.observability_bucket_hours,
             },
             "ai_observability": {
                 "total_calls": ai_totals["model_calls"],
-                "tracking_started_at": self.get_meta("ai_observability:started_at"),
+                "tracking_started_at": counters.get("ai_observability:started_at"),
                 "analysis_attempts": analysis_totals["attempts"],
                 "analysis_successes": analysis_totals["successes"],
                 "analysis_failures": analysis_totals["failures"],

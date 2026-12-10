@@ -296,7 +296,7 @@ def _question_messages(
     if agent_id:
         user_parts.append(f"زمینه: این سؤال درباره‌ی عامل agent={agent_id} است.")
     if alert_id is not None:
-        alert = db.get_alert(alert_id)
+        alert = db.get_alert(alert_id, include_raw=False)
         if alert is not None:
             prior = db.get_alert_analysis(alert_id) or {}
             fact = {
@@ -328,7 +328,7 @@ def _parse_question_answer(raw: str) -> dict[str, Any]:
     if text.startswith("```"):
         text = text.strip("`").lstrip("json").strip()
     parsed = json.loads(text)
-    if not isinstance(parsed, dict) or "answer" not in parsed:
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("answer"), str) or not parsed["answer"].strip():
         raise ValueError("پاسخ مدل JSON ساختارمند نیست")
     meta = {
         "confidence": parsed.get("confidence"),
@@ -415,7 +415,7 @@ def ask_question(
         refs=[{"question_id": question_id}],
         prompt_version=QUESTION_PROMPT_VERSION,
         context_summary=ActivityTrace.context_digest(
-            {"question": question, "agent_id": agent_id, "alert_id": alert_id}
+            {"question_chars": len(question), "agent_id": agent_id, "alert_id": alert_id}
         ),
     )
     trace.mark("CONTEXT_PREPARED")

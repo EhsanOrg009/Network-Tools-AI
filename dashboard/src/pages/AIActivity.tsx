@@ -52,7 +52,9 @@ const TASK_LABEL: Record<string, string> = {
   alert_analysis: "تحلیل هشدار (تکی)",
   event_intelligence: "تحلیل گروه یا رخداد",
   alert_analysis_batch: "تحلیل گروهی هشدارها",
+  endpoint_health: "تحلیل سلامت عامل",
   investigation: "بررسی هوشمند",
+  question: "پرسش از دانش شبکه",
 };
 
 const STAGE_LABEL: Record<string, string> = {
@@ -174,17 +176,17 @@ function TimelineDetail({ requestId }: { requestId: string }) {
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    let alive = true;
+    const controller = new AbortController();
     void (async () => {
       try {
         setErr(null);
-        const d = await api.get<ActivityRow>(`/api/admin/v1/ai-activity/${requestId}`);
-        if (alive) setRow(d);
+        const d = await api.get<ActivityRow>(`/api/admin/v1/ai-activity/${requestId}`, { signal: controller.signal });
+        if (!controller.signal.aborted) setRow(d);
       } catch (e) {
-        setErr(e instanceof ApiError ? e.detail : "بارگیری جزئیات ناموفق بود");
+        if (!controller.signal.aborted) setErr(e instanceof ApiError ? e.detail : "بارگیری جزئیات ناموفق بود");
       }
     })();
-    return () => { alive = false; };
+    return () => controller.abort();
   }, [requestId]);
 
   if (err) return <div className="small" style={{ color: "var(--danger)" }}>{err}</div>;
@@ -245,7 +247,10 @@ function ActivityItem({ row }: { row: ActivityRow }) {
   const label = TASK_LABEL[row.task_type] ?? row.task_type;
   const refs = (row.refs ?? []).map((r) => {
     if (r.alert_id !== undefined) return `هشدار #${faNum(r.alert_id)}`;
+    if (r.subject_id !== undefined) return `موضوع #${faNum(Number(r.subject_id))}`;
     if (r.investigation_id !== undefined) return `بررسی #${faNum(r.investigation_id)}`;
+    if (r.type === "endpoint_analysis" && r.id) return `تحلیل عامل ${String(r.id)}`;
+    if (r.question_id) return `پرسش ${String(r.question_id)}`;
     if (r.target_ip) return r.target_ip;
     return null;
   }).filter(Boolean).join("، ");
@@ -296,27 +301,32 @@ export default function AIActivityPage() {
   const [live, setLive] = useState(true);
   const [refreshKey, setRefresh] = useState(0);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [page, setPage] = useState(0);
+  const [total, setTotal] = useState(0);
+  const limit = 40;
+  const loadSummary = useCallback(async (signal: AbortSignal) => {
     try {
-      setError(null);
-      const qs = new URLSearchParams();
-      if (status) qs.set("status", status);
-      if (taskType) qs.set("task_type", taskType);
-      qs.set("limit", "80");
-      const [s, d] = await Promise.all([
-        api.get<Summary>("/api/admin/v1/ai-activity/summary", { signal }),
-        api.get<{ items: ActivityRow[] }>(`/api/admin/v1/ai-activity?${qs.toString()}`, { signal }),
-      ]);
-      if (signal?.aborted) return;
-      setSummary(s);
-      setItems(d.items);
+      const data = await api.get<Summary>("/api/admin/v1/ai-activity/summary", { signal });
+      if (!signal.aborted) { setSummary(data); setSummaryError(null); }
     } catch (e) {
-      if (signal?.aborted) return;
-      setError(e instanceof ApiError ? e.detail : e instanceof Error ? e.message : "خطای ناشناخته");
+      if (!signal.aborted) setSummaryError(e instanceof Error ? e.message : "دریافت خلاصه ناموفق بود.");
     }
-  }, [status, taskType]);
-
+  }, []);
+  const load = useCallback(async (signal: AbortSignal) => {
+    const qs = new URLSearchParams({ compact: "true", limit: String(limit), offset: String(page * limit) });
+    if (status) qs.set("status", status);
+    if (taskType) qs.set("task_type", taskType);
+    try {
+      const data = await api.get<{ items: ActivityRow[]; total: number }>(`/api/admin/v1/ai-activity?${qs}`, { signal });
+      if (!signal.aborted) { setItems(data.items); setTotal(data.total); setError(null); }
+    } catch (e) {
+      if (!signal.aborted) setError(e instanceof Error ? e.message : "دریافت درخواست‌ها ناموفق بود.");
+    }
+  }, [status, taskType, page]);
+  usePolling(loadSummary, 5000, live, refreshKey);
   usePolling(load, 5000, live, refreshKey);
+  const changePage = (n: number) => { setItems(null); setPage(n); };
 
   const anyFilter = status !== "" || taskType !== "";
 
@@ -343,7 +353,7 @@ export default function AIActivityPage() {
 
       <div style={{ height: 12 }} />
 
-      {error && <ErrorState message={error} onRetry={() => setRefresh((k) => k + 1)} />}
+      {(error || summaryError) && <ErrorState message={error || summaryError!} onRetry={() => setRefresh((k) => k + 1)} />}
 
       <SummaryCards summary={summary} />
 
@@ -372,7 +382,7 @@ export default function AIActivityPage() {
           <div className="row" style={{ gap: 8 }}>
             <select
               className="input" style={{ padding: "4px 8px" }} aria-label="فیلتر وضعیت"
-              value={status} onChange={(e) => setStatus(e.target.value)}
+              value={status} onChange={(e) => { changePage(0); setStatus(e.target.value); }}
             >
               <option value="">همه وضعیت‌ها</option>
               <option value="RUNNING">در حال اجرا</option>
@@ -382,13 +392,15 @@ export default function AIActivityPage() {
             </select>
             <select
               className="input" style={{ padding: "4px 8px" }} aria-label="فیلتر نوع کار"
-              value={taskType} onChange={(e) => setTaskType(e.target.value)}
+              value={taskType} onChange={(e) => { changePage(0); setTaskType(e.target.value); }}
             >
               <option value="">همه انواع</option>
               <option value="alert_analysis">تحلیل هشدار</option>
               <option value="event_intelligence">تحلیل گروه یا رخداد</option>
               <option value="alert_analysis_batch">تحلیل گروهی</option>
+              <option value="endpoint_health">تحلیل سلامت عامل</option>
               <option value="investigation">بررسی هوشمند</option>
+              <option value="question">پرسش از دانش شبکه</option>
             </select>
           </div>
         }
@@ -407,6 +419,11 @@ export default function AIActivityPage() {
             {items.map((row) => <ActivityItem key={row.request_id} row={row} />)}
           </ul>
         )}
+        {(page > 0 || total > limit) && <div className="row">
+          <button className="btn sm" disabled={!page} onClick={() => changePage(page - 1)}>صفحهٔ قبل</button>
+          <span>{faNum(page + 1)} / {faNum(Math.ceil(total / limit))}</span>
+          <button className="btn sm" disabled={(page + 1) * limit >= total} onClick={() => changePage(page + 1)}>صفحهٔ بعد</button>
+        </div>}
       </Card>
     </div>
   );

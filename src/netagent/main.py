@@ -151,6 +151,7 @@ def create_app(settings: Settings | None = None, start_monitor: bool | None = No
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         try:
+            app.state.db.interrupt_ai_activity()
             jobs.start()
             if start_monitor:
                 monitor.start()
@@ -206,9 +207,11 @@ def create_app(settings: Settings | None = None, start_monitor: bool | None = No
     def docs_redirect() -> RedirectResponse:
         return RedirectResponse(url="/api/docs")
 
+    from netagent.api.performance import APIPerformance
     screenshot_wire_limit = 4 * ((settings.screenshot_max_bytes + 2) // 3) + 64 * 1024
     app.add_middleware(EnrollmentBodyLimit, metric_max_bytes=settings.metric_max_payload_bytes,
                        result_max_bytes=max(screenshot_wire_limit, settings.agent_max_task_result_bytes + 64 * 1024))
+    app.add_middleware(APIPerformance)
     app.add_exception_handler(RequestValidationError, monitoring_validation_error)
     app.state.db = db
     app.state.settings = settings

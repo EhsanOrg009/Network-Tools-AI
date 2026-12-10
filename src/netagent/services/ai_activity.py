@@ -23,7 +23,7 @@ import time
 import uuid
 from typing import Any
 
-from netagent.agent.llm_client import LLMClient, LLMStreamEmpty, LLMTruncated
+from netagent.agent.llm_client import LLMClient, LLMStreamEmpty, LLMTruncated, analysis_deadline, request_context
 from netagent.database import Database
 
 log = logging.getLogger("netagent.ai_activity")
@@ -42,6 +42,8 @@ class ActivityTrace:
                  prompt_version: str | None = None,
                  context_summary: str | None = None):
         self.db = db
+        self.task_type = task_type
+        self.refs = refs or []
         self._model_call_id: str | None = None
         try:
             self.request_id = db.create_ai_activity(
@@ -64,9 +66,9 @@ class ActivityTrace:
         except Exception:  # pragma: no cover - observability must not hurt
             log.exception("failed to record activity stage")
 
-    def sent(self, *, provider: str | None = None, model: str | None = None) -> None:
+    def sent(self, *, provider: str | None = None, model: str | None = None, streaming: bool | None = None) -> None:
         """Recorded immediately before the request is handed over."""
-        self.mark("SENT_TO_LLM", provider=provider, model=model)
+        self.mark("SENT_TO_LLM", provider=provider, model=model, streaming=streaming)
 
     def model_call_started(self) -> None:
         """The client passed its lock/cooldown and is invoking the provider."""
@@ -127,13 +129,39 @@ class ActivityTrace:
         return blob[:max_chars]
 
 
-def traced_chat(
+def traced_chat(llm, messages, *, trace=None, max_tokens=None, response_format=None, streaming=True,
+                before_dispatch=None):
+    if not isinstance(llm, LLMClient):
+        return _traced_chat(llm, messages, trace=trace, before_dispatch=before_dispatch)
+    fields = {}
+    if trace:
+        fields.update(activity_id=trace.request_id, analysis_type=trace.task_type)
+        refs = trace.refs
+        if refs:
+            ref = refs[0]
+            fields.update({k: ref[k] for k in ("job_id", "queue_wait_ms", "retry_count") if k in ref})
+            if "intel_analysis_id" in ref:
+                fields["job_id"] = ref["intel_analysis_id"]
+            if len(refs) > 1:
+                fields["batch_size"] = len(refs)
+    token = request_context.set(fields)
+    try:
+        with analysis_deadline(time.monotonic() + llm.settings.llm_timeout_seconds):
+            return _traced_chat(llm, messages, trace=trace, max_tokens=max_tokens, response_format=response_format,
+                                streaming=streaming, before_dispatch=before_dispatch)
+    finally:
+        request_context.reset(token)
+
+
+def _traced_chat(
     llm: Any,
     messages: list[dict[str, str]],
     *,
     trace: ActivityTrace | None = None,
     max_tokens: int | None = None,
     response_format: dict | None = None,
+    streaming: bool = True,
+    before_dispatch=None,
 ) -> str:
     """Chat call used by background workers and the orchestrator.
 
@@ -145,29 +173,26 @@ def traced_chat(
     ``response_format`` (Structured Outputs) is passed through to LLMClient
     and ignored by plain fakes.
     """
-    if trace is None:
-        if isinstance(llm, LLMClient):
-            return llm.chat(messages, max_tokens=max_tokens,
-                            response_format=response_format)
-        return llm.chat(messages)
+    started = None
 
-    trace.sent(provider=_provider(llm), model=_model_name(llm))
-    started = time.monotonic()
-    first_token_logged = False
-    finish_captured: dict = {}
+    def dispatch(is_streaming):
+        nonlocal started
+        if before_dispatch:
+            before_dispatch()
+        if trace:
+            trace.sent(provider=_provider(llm), model=_model_name(llm), streaming=is_streaming)
+            trace.model_call_started()
+        started = time.monotonic()
 
-    def _hook() -> None:
-        nonlocal first_token_logged
-        if not first_token_logged:
-            first_token_logged = True
-            trace.first_token((time.monotonic() - started) * 1000.0, streaming=True)
+    def first_token():
+        trace.first_token((time.monotonic() - started) * 1000.0, streaming=True)
 
-    if isinstance(llm, LLMClient):
+    if isinstance(llm, LLMClient) and trace and streaming:
         try:
             text = llm.chat_stream(
-                messages, max_tokens=max_tokens, first_token_cb=_hook,
+                messages, max_tokens=max_tokens, first_token_cb=first_token,
                 response_format=response_format,
-                call_started_cb=trace.model_call_started,
+                call_started_cb=lambda: dispatch(True),
             )
         except LLMStreamEmpty:
             _record_stream_meta(llm, trace)
@@ -178,26 +203,25 @@ def traced_chat(
             _record_stream_meta(llm, trace)
             raise
         else:
-            finish_captured = {
-                "finish_reason": llm.last_finish_reason,
-                "prompt_tokens": _token_count(llm.last_usage, "prompt_tokens"),
-                "completion_tokens": _token_count(llm.last_usage, "completion_tokens"),
-            }
-            trace.stream_finished(**finish_captured)
+            _record_stream_meta(llm, trace)
             trace.mark("RESPONSE_RECEIVED")
             return text
+    if isinstance(llm, LLMClient):
         try:
-            trace.sent(provider=_provider(llm), model=_model_name(llm))
+            callback = (lambda: dispatch(False)) if trace or before_dispatch else None
             text = llm.chat(messages, max_tokens=max_tokens, response_format=response_format,
-                            call_started_cb=trace.model_call_started)
-            _record_stream_meta(llm, trace)
+                            call_started_cb=callback)
         except LLMTruncated:
-            _record_stream_meta(llm, trace)
+            if trace:
+                _record_stream_meta(llm, trace)
             raise
+        if trace:
+            _record_stream_meta(llm, trace)
     else:
-        trace.model_call_started()
+        dispatch(False)
         text = llm.chat(messages)
-    trace.mark("RESPONSE_RECEIVED")
+    if trace:
+        trace.mark("RESPONSE_RECEIVED")
     return text
 
 

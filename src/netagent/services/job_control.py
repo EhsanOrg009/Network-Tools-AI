@@ -18,6 +18,9 @@ class JobTimedOut(RuntimeError):
 class JobContext:
     cancel: Event
     deadline: float = float("inf")
+    queued_until: float = float("inf")
+    job_id: str | None = None
+    deadline_recorded: bool = False
 
 
 current_job = contextvars.ContextVar("netagent_job", default=None)

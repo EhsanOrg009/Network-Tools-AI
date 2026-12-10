@@ -87,36 +87,39 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
 
   const load = useCallback(async (signal: AbortSignal) => {
     try {
-      const data = await api.get<AgentBundle>(`/api/admin/v1/agents/${agentId}?inventory=true&inventory_history=false`, { signal });
-      if (!signal.aborted) { setBundle(data); setError(null); }
+      setError(null);
+      const d = await api.get<AgentBundle>(`/api/admin/v1/agents/${agentId}?inventory=true&inventory_history=false`, { signal });
+      if (!signal.aborted) setBundle(d);
     } catch (e) {
       if (!signal.aborted) setError(e instanceof Error ? e.message : "خطای ناشناخته");
     }
   }, [agentId]);
   usePolling(load, 10000, true, refreshKey);
 
-  const [historyError, setHistoryError] = useState<string | null>(null);
-  const showTasks = ["activity", "diagnostics", "manage"].includes(tab);
-  const showAudit = tab === "activity";
-  const loadHistory = useCallback(async (signal: AbortSignal) => {
-    if (!showTasks) return;
-    setHistoryError(null);
-    const request = async <T,>(path: string, update: (payload: T) => void) => {
-      try {
-        const data = await api.get<T>(path, { signal });
-        if (!signal.aborted) update(data);
-      } catch (e) {
-        if (!signal.aborted) setHistoryError(e instanceof Error ? e.message : "خطا در دریافت تاریخچه");
-      }
-    };
-    await Promise.all([
-      request<{items: TaskRow[]}>(`/api/admin/v1/tasks?agent_id=${agentId}&limit=50`, data => setTasks(data.items)),
-      showAudit && request<{items: AuditRow[]}>("/api/admin/v1/audit?limit=300", data => {
-        setAudit(data.items.filter(row => (row.target ?? "").includes(agentId)).slice(0, 40));
-      }),
-    ]);
-  }, [agentId, showTasks, showAudit]);
-  usePolling(loadHistory, 10000, showTasks, refreshKey);
+  const [taskError, setTaskError] = useState("");
+  const [auditError, setAuditError] = useState("");
+  const needTasks = ["activity", "diagnostics", "manage"].includes(tab);
+  const loadTasks = useCallback(async (signal: AbortSignal) => {
+    if (!needTasks) return;
+    try {
+      const data = await api.get<{ items: TaskRow[] }>(`/api/admin/v1/tasks?agent_id=${agentId}&limit=50`, { signal });
+      if (!signal.aborted) { setTasks(data.items); setTaskError(""); }
+    } catch (e) {
+      if (!signal.aborted) { setTasks(null); setTaskError(e instanceof Error ? e.message : "خطا در دریافت تسک‌ها"); }
+    }
+  }, [agentId, needTasks]);
+  const needAudit = tab === "activity";
+  const loadAudit = useCallback(async (signal: AbortSignal) => {
+    if (!needAudit) return;
+    try {
+      const data = await api.get<{ items: AuditRow[] }>(`/api/admin/v1/audit?target_contains=${encodeURIComponent(agentId)}&limit=40`, { signal });
+      if (!signal.aborted) { setAudit(data.items); setAuditError(""); }
+    } catch (e) {
+      if (!signal.aborted) { setAudit(null); setAuditError(e instanceof Error ? e.message : "خطا در دریافت حسابرسی"); }
+    }
+  }, [agentId, needAudit]);
+  usePolling(loadTasks, 10000, needTasks, refreshKey);
+  usePolling(loadAudit, 10000, needAudit, refreshKey);
 
   async function requestTask(type: string) {
     setBusyTask(type);
@@ -211,7 +214,8 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
         ))}
       </div>
 
-      {showTasks && historyError && <p role="alert">{historyError}</p>}
+      {needTasks && taskError && <p role="alert">{taskError}</p>}
+      {needAudit && auditError && <p role="alert">{auditError}</p>}
       {tab === "performance" && <>
         {error && <p role="alert">تازه‌سازی اطلاعات عامل ناموفق بود. {error}</p>}
         <Suspense fallback={<SkeletonRows rows={4} />}>
@@ -401,7 +405,7 @@ function AgentWorkspace({ agentId }: { agentId: string }) {
                 <dt>فاصله ضربان پیکربندی‌شده</dt><dd>{fmtSeconds(a.heartbeat_interval_seconds)}</dd>
                 <dt>ثبت‌نام</dt><dd>{fmtDateTime(a.enrolled_at)}</dd>
                 <dt>تسک در صف</dt>
-                <dd>{faNum(tasks?.filter((t) => ["pending", "dispatched"].includes(t.status)).length ?? 0)}</dd>
+                <dd>{tasks ? faNum(tasks.filter((t) => ["pending", "dispatched"].includes(t.status)).length) : "—"}</dd>
               </dl>
               <div className="divider" />
               <div className="small muted">

@@ -139,3 +139,27 @@ def test_restart_does_not_archive_current_knowledge(db):
     another = Database(db.path)
     assert another.get_memory("keep")["title"] == "keep"
     another.close()
+
+
+def test_expired_queued_job_never_invokes_its_callable(db, settings):
+    settings.job_workers = 1
+    settings.job_queue_size = 1
+    settings.job_queue_wait_seconds = 0.15
+    manager = JobManager(db, settings)
+    entered, release, ran = threading.Event(), threading.Event(), threading.Event()
+    try:
+        manager.submit("blocking", lambda: entered.set() or release.wait(4))
+        assert entered.wait(2)
+        job = manager.submit("waiting", ran.set)
+        eventually(lambda: manager.get(job)["status"] == "failed")
+        assert "queue wait" in manager.get(job)["error"]
+        assert manager.get(job)["started_at"] is None
+        settings.job_queue_wait_seconds = 2
+        later = manager.submit("unrelated", lambda: 123)
+        release.set()
+        manager._queue.join()
+        assert not ran.is_set()
+        assert manager.get(later)["result"] == 123
+    finally:
+        release.set()
+        manager.shutdown()

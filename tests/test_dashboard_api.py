@@ -134,3 +134,27 @@ def test_daily_trend_counts_events_and_alerts_under_the_api_series_names(full_cl
     today = data["trend_7d"][-1]
     assert today["events"] == 1 and today["alerts"] == 1
     assert set(today) == {"date", "events", "alerts", "audit"}
+
+
+def test_overview_includes_security_score_and_telemetry(full_client):
+    data = full_client.get("/api/dashboard/v1/overview", headers=admin_headers()).json()
+    assert "security_score" in data
+    assert 0 <= data["security_score"]["score"] <= 100
+    assert data["security_score"]["level"] in ("عالی", "پایدار", "نیازمند پایش", "بحرانی")
+    assert isinstance(data["security_score"]["factors"], list)
+
+    assert "telemetry" in data
+    assert "platform" in data["telemetry"]
+    assert "python_version" in data["telemetry"]
+    assert "disk" in data["telemetry"]
+    assert "memory_rss_mb" in data["telemetry"]
+
+
+def test_export_report_endpoint(full_client):
+    r = full_client.get("/api/dashboard/v1/export-report", headers=admin_headers())
+    assert r.status_code == 200
+    data = r.json()
+    assert "title" in data
+    assert "security_posture" in data
+    assert "summary" in data
+    assert "telemetry" in data

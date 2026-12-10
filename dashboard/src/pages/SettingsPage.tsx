@@ -4,8 +4,9 @@
  * the backend decides what is safe to export.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import { api, getToken, setToken as storeToken } from "../lib/api";
+import { usePolling } from "../lib/polling";
 import { Card, EmptyState, ErrorState, SkeletonRows } from "../components/ui";
 import { useToast } from "../components/toast";
 import { useTheme } from "../lib/theme";
@@ -24,27 +25,33 @@ export default function SettingsPage() {
   const [tokenBusy, setTokenBusy] = useState(false);
   const [audit, setAudit] = useState<AuditRow[] | null>(null);
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [refreshKey, setRefresh] = useState(0);
+  const [auditRefreshKey, setAuditRefresh] = useState(0);
   const { theme, toggle } = useTheme();
   const toast = useToast();
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal: AbortSignal) => {
     try {
       setError(null);
-      const d = await api.get<ServerSettings>("/api/dashboard/v1/settings");
-      setServer(d);
+      const d = await api.get<ServerSettings>("/api/dashboard/v1/settings", { signal });
+      if (!signal.aborted) setServer(d);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "خطای ناشناخته");
+      if (!signal.aborted) setError(e instanceof Error ? e.message : "خطای ناشناخته");
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load]);
+  usePolling(load, 0, false, refreshKey);
 
-  const loadAudit = useCallback(async () => {
+  const loadAudit = useCallback(async (signal: AbortSignal) => {
     setAuditError(null);
-    try { setAudit((await api.get<{ items: AuditRow[] }>("/api/admin/v1/audit?limit=50")).items); }
-    catch (e) { setAuditError(e instanceof Error ? e.message : "دریافت حسابرسی ناموفق بود."); }
+    try {
+      const d = await api.get<{ items: AuditRow[] }>("/api/admin/v1/audit?limit=50", { signal });
+      if (!signal.aborted) setAudit(d.items);
+    } catch (e) {
+      if (!signal.aborted) setAuditError(e instanceof Error ? e.message : "دریافت حسابرسی ناموفق بود.");
+    }
   }, []);
-  useEffect(() => { void loadAudit(); }, [loadAudit]);
+  usePolling(loadAudit, 0, false, refreshKey + auditRefreshKey);
 
   async function saveToken() {
     if (tokenBusy || !tokenInput.trim()) return;
@@ -62,9 +69,9 @@ export default function SettingsPage() {
     { title: "اتصال و پوشش", keys: ["app_host", "app_port", "monitor_cidrs", "authorized_targets"] },
     { title: "کشف شبکه", keys: ["discovery_excluded_cidrs", "discovery_excluded_interfaces", "auto_discovery_max_addresses", "auto_discovery_min_reporters"] },
     { title: "عامل‌ها و ثبت‌نام", keys: ["allow_auto_registration", "enrollment_request_ttl_minutes", "max_pending_enrollment_requests", "registration_rate_limit_per_hour", "agent_heartbeat_interval_seconds", "agent_heartbeat_timeout_seconds", "agent_inventory_interval_seconds"] },
-    { title: "کنسول و امنیت", keys: ["allow_admin_python_console", "console_session_ttl_seconds", "console_idle_timeout_seconds", "console_command_timeout_seconds", "console_max_output_bytes"] },
-    { title: "مدل هوش مصنوعی", keys: ["llm_enabled", "llm_base_url", "llm_model", "llm_timeout_seconds", "llm_max_output_tokens", "llm_structured_outputs"] },
-    { title: "ظرفیت تحلیل و کارهای پس‌زمینه", keys: ["ai_analysis_enabled", "ai_analysis_backlog_limit", "ai_analysis_intake_limit", "ai_analysis_batch_size", "job_workers", "job_queue_size"] },
+    { title: "کنسول و امنیت", keys: ["allow_admin_python_exec", "allow_admin_python_console", "console_session_ttl_seconds", "console_idle_timeout_seconds", "console_command_timeout_seconds", "console_max_output_bytes"] },
+    { title: "مدل هوش مصنوعی", keys: ["llm_enabled", "llm_base_url", "llm_model", "llm_timeout_seconds", "llm_first_content_timeout_seconds", "llm_connect_timeout_seconds", "llm_timeout_cooldown_seconds", "llm_max_output_tokens", "llm_structured_outputs"] },
+    { title: "ظرفیت تحلیل و کارهای پس‌زمینه", keys: ["ai_analysis_enabled", "ai_analysis_backlog_limit", "ai_analysis_intake_limit", "ai_analysis_batch_size", "job_workers", "job_queue_size", "job_queue_wait_seconds", "job_timeout_seconds"] },
     { title: "مانیتورینگ", keys: ["suricata_eve_path", "enable_monitor"] },
   ];
 
@@ -81,7 +88,7 @@ export default function SettingsPage() {
             </div>
           </div>
           <div className="spacer" />
-          <button className="btn" onClick={() => void load()}>↻ به‌روزرسانی</button>
+          <button className="btn" onClick={() => setRefresh((k) => k + 1)}>↻ به‌روزرسانی</button>
         </div>
       </div>
 
@@ -90,7 +97,7 @@ export default function SettingsPage() {
           {server === null && !error ? <div className="card card-pad"><SkeletonRows rows={6} /></div>
             : error ? (
               <div className="card">
-                <ErrorState message={error} onRetry={() => void load()} />
+                <ErrorState message={error} onRetry={() => setRefresh((k) => k + 1)} />
               </div>
             )
               : !server ? <EmptyState title="تنظیمات خالی" />
@@ -128,7 +135,7 @@ export default function SettingsPage() {
               </dd>
               <dt>منطقه‌ی زمانی</dt><dd>Asia/Tehran (تاریخ شمسی)</dd>
               <dt>زبان رابط</dt><dd>فارسی — RTL</dd>
-              <dt>به‌روزرسانی داده</dt><dd>بررسی اتصال هر ۲۰ ثانیه؛ صفحات زنده با فاصلهٔ مشخص خود</dd>
+              <dt>به‌روزرسانی داده</dt><dd>بررسی اتصال هر ۶۰ ثانیه؛ صفحات زنده با فاصلهٔ مشخص خود</dd>
             </dl>
           </Card>
 
@@ -156,8 +163,8 @@ export default function SettingsPage() {
         </div>
       </div>
       <section id="audit-records" className="section-gap">
-        <Card pad={false} title="حسابرسی عملیات" extra={<button className="btn sm" onClick={() => void loadAudit()}>↻ به‌روزرسانی حسابرسی</button>}>
-          {auditError ? <ErrorState message={auditError} onRetry={() => void loadAudit()} /> : audit === null ? <SkeletonRows />
+        <Card pad={false} title="حسابرسی عملیات" extra={<button className="btn sm" onClick={() => setAuditRefresh((k) => k + 1)}>↻ به‌روزرسانی حسابرسی</button>}>
+          {auditError ? <ErrorState message={auditError} onRetry={() => setAuditRefresh((k) => k + 1)} /> : audit === null ? <SkeletonRows />
             : audit.length === 0 ? <EmptyState title="عملیاتی ثبت نشده" hint="تغییر تنظیم خودکار و درخواست‌های تحلیل تکی در اینجا ثبت می‌شوند." />
             : <div className="table-wrap"><table className="data"><thead><tr><th>زمان</th><th>کنش</th><th>عامل عملیات</th><th>هدف</th></tr></thead><tbody>
               {audit.map((entry, i) => <tr key={i}><td>{fmtDateTime(entry.at)}</td><td className="technical">{entry.action}</td><td>{entry.actor}</td><td className="technical">{entry.target ?? "—"}</td></tr>)}

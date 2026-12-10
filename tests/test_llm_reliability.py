@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import httpx
 import pytest
 from openai import APITimeoutError
+from tests.fake_completion import fake_completion
 
 from netagent.agent.llm_client import LLMClient, LLMBusy, LLMTimeout, LLMStructuredUnsupported, LLMUnavailable
 from netagent.services.ai_analysis import AlertAnalysisWorker, ANALYSIS_SCHEMA
@@ -25,7 +26,7 @@ def test_no_hidden_retry_and_separate_connect_timeout(settings):
 def test_timeout_cooldown_does_not_send_duplicate(settings):
     client = LLMClient(settings)
     create = Mock(side_effect=APITimeoutError(request=httpx.Request('POST', 'http://localhost')))
-    client._client.chat.completions.create = create
+    fake_completion(client, create)
     with pytest.raises(LLMTimeout): client.chat([])
     with pytest.raises(LLMBusy): client.chat([])
     assert create.call_count == 1
@@ -42,7 +43,8 @@ def test_generation_is_serial_and_metadata_is_thread_local(settings):
         entered.set()
         assert release.wait(3)
         return completion(tokens=7)
-    client._client.chat.completions.create = Mock(side_effect=generate)
+    create = Mock(side_effect=generate)
+    fake_completion(client, create)
     observed = []
     def first():
         client.chat([])
@@ -57,7 +59,7 @@ def test_generation_is_serial_and_metadata_is_thread_local(settings):
         release.set()
         thread.join(3)
     assert observed == [7]
-    assert client._client.chat.completions.create.call_count == 1
+    assert create.call_count == 1
 
 
 def test_stream_has_wall_deadline_and_is_closed(settings, monkeypatch):
@@ -72,7 +74,7 @@ def test_stream_has_wall_deadline_and_is_closed(settings, monkeypatch):
             yield SimpleNamespace(choices=[])
         def close(self): self.closed = True
     stream = Stream()
-    client._client.chat.completions.create = Mock(return_value=stream)
+    fake_completion(client, Mock(return_value=stream))
     with pytest.raises(LLMTimeout): client.chat_stream([])
     assert stream.closed
 
@@ -90,7 +92,7 @@ def test_nonstream_response_requires_completion_signal(settings):
     client = LLMClient(settings)
     response = completion()
     response.choices[0].finish_reason = None
-    client._client.chat.completions.create = Mock(return_value=response)
+    fake_completion(client, Mock(return_value=response))
     with pytest.raises(LLMUnavailable, match='finish signal'):
         client.chat([])
 
@@ -110,7 +112,7 @@ def test_transport_timeout_midstream_closes_and_cools_down(settings):
         def close(self): self.closed = True
     stream = Stream()
     create = Mock(return_value=stream)
-    client._client.chat.completions.create = create
+    fake_completion(client, create)
     with pytest.raises(LLMTimeout):
         client.chat_stream([])
     assert stream.closed

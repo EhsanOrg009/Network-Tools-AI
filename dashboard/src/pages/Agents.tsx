@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import type { AgentSummary } from "../lib/types";
@@ -25,41 +25,36 @@ export default function AgentsPage() {
   const toast = useToast();
   const navigate = useNavigate();
 
+  const [page, setPage] = useState(0);
+  const [search, setSearch] = useState("");
+  const [total, setTotal] = useState(0);
+  const [counts, setCounts] = useState({ active: 0, stale: 0, revoked: 0 });
+  const [loaded, setLoaded] = useState("");
+  const limit = 50;
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (q.trim() !== search) { setPage(0); setSearch(q.trim()); }
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [q, search]);
+  const params = new URLSearchParams({ include_revoked: "true", limit: String(limit), offset: String(page * limit),
+    sort: sort.key, descending: String(sort.dir < 0) });
+  if (search) params.set("search", search);
+  if (stateFilter !== "all") params.set("state", stateFilter);
+  if (osFilter !== "همه") params.set("platform", osFilter);
+  const path = "/api/admin/v1/agents?" + params;
   const load = useCallback(async (signal: AbortSignal) => {
     try {
-      const d = await api.get<{ items: AgentSummary[] }>("/api/admin/v1/agents?include_revoked=true&limit=500", { signal });
-      if (!signal.aborted) { setAgents(d.items); setError(null); }
+      const data = await api.get<{ items: AgentSummary[]; total: number; counts: typeof counts }>(path, { signal });
+      if (!signal.aborted) {
+        setAgents(data.items); setTotal(data.total); setCounts(data.counts); setError(null); setLoaded(path);
+      }
     } catch (e) {
       if (!signal.aborted) setError(e instanceof Error ? e.message : "خطای ناشناخته");
     }
-  }, []);
-
+  }, [path]);
   usePolling(load, 30000, true, refreshKey);
-
-  const filtered = useMemo(() => {
-    let items = [...(agents ?? [])];
-    const needle = q.trim().toLowerCase();
-    if (needle) {
-      items = items.filter((a) =>
-        (a.hostname ?? "").toLowerCase().includes(needle) ||
-        a.id.toLowerCase().includes(needle) ||
-        (a.claimed_ips ?? []).some((ip) => ip.toLowerCase().includes(needle)),
-      );
-    }
-    if (stateFilter !== "all") items = items.filter((a) => a.status === stateFilter);
-    if (osFilter !== "همه") {
-      items = items.filter((a) => (a.platform ?? "").toLowerCase().includes(osFilter.toLowerCase()));
-    }
-    const rank: Record<string, number> = { active: 0, stale: 1, revoked: 2 };
-    items.sort((a, b) => {
-      let r = 0;
-      if (sort.key === "status") r = (rank[a.status] ?? 3) - (rank[b.status] ?? 3);
-      else if (sort.key === "hostname" || sort.key === "platform") r = (a[sort.key] ?? "").localeCompare(b[sort.key] ?? "");
-      else r = new Date(a[sort.key] ?? 0).getTime() - new Date(b[sort.key] ?? 0).getTime();
-      return r * sort.dir;
-    });
-    return items;
-  }, [agents, q, stateFilter, osFilter, sort]);
+  const filtered = loaded === path ? agents ?? [] : [];
 
   async function doRevoke() {
     if (!revokeTarget) return;
@@ -77,15 +72,16 @@ export default function AgentsPage() {
   }
 
   function toggleSort(key: SortKey) {
+    setPage(0);
     setSort((s) => (s.key === key ? { key, dir: s.dir === 1 ? -1 : 1 } : { key, dir: 1 }));
   }
 
   return (
     <div>
       {agents && <div className="stats-grid">
-        <StatCard label="عامل‌های آنلاین" value={faNum(agents.filter((a) => a.status === "active").length)} icon={<IconAgents size={18} />} color="var(--ok)" hint="با ضربان تازه در هسته" />
-        <StatCard label="بدون ضربان تازه" value={faNum(agents.filter((a) => a.status === "stale").length)} icon={<IconHeartbeat size={18} />} color="var(--warn)" hint="نیازمند بررسی ارتباط دستگاه" />
-        <StatCard label="دسترسی باطل‌شده" value={faNum(agents.filter((a) => a.status === "revoked").length)} icon={<IconOff size={18} />} color="var(--muted)" hint="تاریخچه و شناسه محفوظ است" />
+        <StatCard label="عامل‌های آنلاین" value={faNum(counts.active)} icon={<IconAgents size={18} />} color="var(--ok)" hint="با ضربان تازه در هسته" />
+        <StatCard label="بدون ضربان تازه" value={faNum(counts.stale)} icon={<IconHeartbeat size={18} />} color="var(--warn)" hint="نیازمند بررسی ارتباط دستگاه" />
+        <StatCard label="دسترسی باطل‌شده" value={faNum(counts.revoked)} icon={<IconOff size={18} />} color="var(--muted)" hint="تاریخچه و شناسه محفوظ است" />
       </div>}
       <div className="card card-pad" style={{ marginBottom: 14 }}>
         <div className="row wrap">
@@ -103,13 +99,13 @@ export default function AgentsPage() {
               />
             </div>
           </div>
-          <select className="input" style={{ width: 160 }} value={stateFilter} onChange={(e) => setStateFilter(e.target.value)}>
+          <select className="input" style={{ width: 160 }} value={stateFilter} onChange={(e) => { setPage(0); setStateFilter(e.target.value); }}>
             <option value="all">همه‌ی وضعیت‌ها</option>
             <option value="active">آنلاین</option>
             <option value="stale">بدون ضربان</option>
             <option value="revoked">باطل‌شده</option>
           </select>
-          <select className="input" style={{ width: 150 }} value={osFilter} onChange={(e) => setOsFilter(e.target.value)}>
+          <select className="input" style={{ width: 150 }} value={osFilter} onChange={(e) => { setPage(0); setOsFilter(e.target.value); }}>
             {OS_FILTERS.map((o) => <option key={o} value={o}>{o === "همه" ? "همه‌ی سیستم‌عامل‌ها" : o}</option>)}
           </select>
           <div className="spacer" />
@@ -118,7 +114,7 @@ export default function AgentsPage() {
       </div>
 
       <Card pad={false}>
-        {agents === null && !error ? (
+        {(agents === null || loaded !== path) && !error ? (
           <SkeletonRows rows={5} />
         ) : error ? (
           <ErrorState message={error} onRetry={() => setRefresh((k) => k + 1)} />
@@ -169,7 +165,11 @@ export default function AgentsPage() {
       </Card>
 
       <div className="row section-gap">
-        <span className="small muted">{faNum(filtered.length)} عامل</span>
+        <span className="small muted">{faNum(total)} عامل</span>
+        {(page > 0 || total > limit) && <>
+          <button className="btn sm" disabled={!page} onClick={() => setPage(page - 1)}>صفحهٔ قبل</button>
+          <button className="btn sm" disabled={(page+1)*limit >= total} onClick={() => setPage(page + 1)}>صفحهٔ بعد</button>
+        </>}
       </div>
 
       <ConfirmDialog

@@ -492,7 +492,7 @@ def list_ai_analyses(
                 raise ValueError()
         except ValueError:
             raise HTTPException(422, detail="شناسه‌های هشدار نامعتبر است.")
-        return {"items": [row for aid in dict.fromkeys(ids) if (row := db.get_alert_analysis(aid)) is not None]}
+        return {"items": db.analyses_for_alerts(list(dict.fromkeys(ids)))}
     return {"items": db.list_alert_analyses(status=status, limit=limit)}
 
 
@@ -504,13 +504,18 @@ class SecurityAutoAnalysisBody(BaseModel):
 
 @router.get("/security-ai", tags=["مدیریت مدیر شبکه"], summary="وضعیت واقعی صف و کنترل تحلیل امنیت",
             description="تنظیم ماندگار، شمارش کل صف، آخرین پردازش و بررسی اتصال و وجود مدل؛ بدون تولید پاسخ مدل.",
-            responses={k: v for k, v in _responses("وضعیت تحلیل امنیت.", {"auto_enabled": False,
+            responses=_responses("وضعیت تحلیل امنیت.", {"auto_enabled": False,
                 "counts": {"PENDING": 0, "PROCESSING": 0, "COMPLETED": 0, "FAILED": 0},
-                "model": "gemma-4-e4b:latest", "connection": {"ok": False, "detail": "disabled"}}).items() if k != 422})
-def security_ai_status(request: Request) -> dict[str, Any]:
+                "model": "gemma-4-e4b:latest", "connection": {"ok": False, "detail": "disabled"}}))
+def security_ai_status(request: Request, probe: bool = Query(False, description="بررسی مستقیم اتصال مدل به درخواست مدیر؛ پیش‌فرض آخرین مشاهدهٔ کارگر است.")) -> dict[str, Any]:
     db, settings = _ctx(request)
     llm = request.app.state.llm
-    connection = llm.connection_status() if llm is not None else {"ok": False, "detail": "disabled"}
+    connection = {"ok": False, "detail": "disabled" if llm is None else "unchecked"}
+    if llm is not None:
+        if probe:
+            connection = llm.connection_status()
+        elif hasattr(llm, "last_connection_status"):
+            connection = llm.last_connection_status()
     return {**db.analysis_summary(), "model": settings.llm_model,
             "connection": connection, "worker_enabled": settings.ai_analysis_enabled and llm is not None,
             "capacity": settings.ai_analysis_backlog_limit}
@@ -652,9 +657,7 @@ def ai_activity_summary(
     db, settings = _ctx(request)
     _guard(request, authorization, x_admin_actor)
     summary = db.ai_activity_summary()
-    summary["queue"] = {
-        "alert_analysis_pending_and_running": db.pending_alert_analysis_count(),
-    }
+    summary["queue"] = db.queue_metrics()
     summary["model"] = settings.llm_model if settings.llm_enabled else None
     summary["llm_enabled"] = settings.llm_enabled
     return summary
@@ -688,6 +691,7 @@ def ai_activity_summary(
 )
 def list_ai_activity(
     request: Request,
+    compact: bool = Query(False, description="خلاصهٔ ردیف؛ جزئیات خط زمانی جداگانه در دسترس است."),
     task_type: str | None = Query(
         None, description="فیلتر نوع کار مانند alert_analysis، alert_analysis_batch، event_intelligence یا investigation."
     ),
@@ -711,7 +715,7 @@ def list_ai_activity(
     db, _ = _ctx(request)
     _guard(request, authorization, x_admin_actor)
     items, total = db.list_ai_activity(
-        task_type=task_type, status=status, limit=limit, offset=offset
+        compact=compact, task_type=task_type, status=status, limit=limit, offset=offset
     )
     return {"items": items, "total": total}
 
@@ -1247,6 +1251,12 @@ def list_agents(
     include_revoked: bool = Query(False, description="نمایش عوامل باطل‌شده هم."),
     limit: int = Query(100, ge=1, le=500, description="حداکثر تعداد ردیف (۱ تا ۵۰۰)."),
     offset: int = Query(0, ge=0, description="صفحه‌بندی."),
+    sort: Literal["status", "hostname", "platform", "enrolled_at", "last_heartbeat_at"] | None = Query(
+        None, description="ترتیب فهرست صفحه‌بندی‌شدهٔ عامل‌ها."),
+    descending: bool = Query(False, description="مرتب‌سازی نزولی فهرست."),
+    search: str = Query("", max_length=200, description="جست‌وجو در نام، نشانی یا شناسهٔ عامل."),
+    state: Literal["active", "stale", "revoked"] | None = Query(None, description="وضعیت عامل."),
+    platform: str = Query("", max_length=64, description="فیلتر سیستم‌عامل."),
     authorization: str | None = Header(
         default=None,
         description=(
@@ -1265,11 +1275,14 @@ def list_agents(
 ) -> dict[str, Any]:
     db, settings = _ctx(request)
     _guard(request, authorization, x_admin_actor)
-    _, settings2 = _ctx(request)
-    items = [
-        agent_public_view(a, settings2)
-        for a in db.list_agents(limit=limit, offset=offset, include_revoked=include_revoked)
-    ]
+    if sort or search or state or platform or descending:
+        rows, total, counts = db.agent_directory(
+            stale_before=settings.agent_stale_threshold_epoch(), include_revoked=include_revoked,
+            search=search.strip(), state=state, platform=platform, sort=sort or "status",
+            descending=descending, limit=limit, offset=offset)
+        return {"items": [agent_public_view(row, settings) for row in rows], "total": total, "counts": counts}
+    items = [agent_public_view(a, settings) for a in db.list_agents(
+        limit=limit, offset=offset, include_revoked=include_revoked)]
     return {"items": items}
 
 
@@ -2279,6 +2292,7 @@ def terminate_console_session(
 )
 def list_audit(
     request: Request,
+    target_contains: str | None = Query(None, max_length=128, description="فیلتر متنی روی هدف رکورد حسابرسی."),
     action: str | None = Query(None, description="فیلتر نوع رویداد مثل admin_script.submit."),
     limit: int = Query(100, ge=1, le=500, description="حداکثر تعداد ردیف."),
     offset: int = Query(0, ge=0, description="صفحه‌بندی."),
@@ -2300,7 +2314,7 @@ def list_audit(
 ) -> dict[str, Any]:
     db, _ = _ctx(request)
     _guard(request, authorization, x_admin_actor)
-    items, total = db.list_audit(action=action, limit=limit, offset=offset)
+    items, total = db.list_audit(target_contains=target_contains, action=action, limit=limit, offset=offset)
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 

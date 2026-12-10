@@ -1,4 +1,4 @@
-import { render, screen, waitFor, fireEvent, within } from "@testing-library/react";
+import { act, render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import type { Mocked } from "vitest";
 import SecurityPage from "../pages/Security";
@@ -257,4 +257,67 @@ describe("SecurityPage AI analysis", () => {
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("ظرفیت صف پر است"));
     expect(mockedApi.post).toHaveBeenCalledWith("/api/admin/v1/ai-analyses/34/analyze");
   });
+});
+
+it("renders the alert and its persisted result while queue status is still waiting", async () => {
+  let release!: () => void;
+  const status = new Promise(resolve => { release = () => resolve(STATUS); });
+  mockedApi.get.mockImplementation(async path => {
+    if (path === "/api/admin/v1/security-ai") return status;
+    if (path.startsWith("/api/alerts?")) return { ...ALERTS, analyses: [
+      { alert_id: ALERT.id, status: "COMPLETED", summary: "persisted result" },
+    ] };
+    throw Error("duplicate analysis lookup");
+  });
+  const view = renderPage();
+  expect(await screen.findByText("persisted result")).toBeInTheDocument();
+  expect(mockedApi.get).toHaveBeenCalledTimes(2);
+  expect(mockedApi.post).not.toHaveBeenCalled();
+  view.unmount();
+  expect(mockedApi.get.mock.calls.every(([, opts]) => opts?.signal?.aborted)).toBe(true);
+  release();
+});
+
+it("keeps persisted analysis visible when only the queue-status read fails", async () => {
+  mockedApi.get.mockImplementation(async path => {
+    if (path === "/api/admin/v1/security-ai") throw Error("offline");
+    return { ...ALERTS, analyses: [{ alert_id: ALERT.id, status: "COMPLETED", summary: "stored answer" }] };
+  });
+  renderPage();
+  expect(await screen.findByText("stored answer")).toBeVisible();
+  expect(screen.getByRole("alert")).toBeVisible();
+});
+
+it("refreshes only running and eligible queued analyses, and stops when unmounted", async () => {
+  vi.useFakeTimers();
+  try {
+    mockedApi.get.mockImplementation(async (path) => {
+      if (path === "/api/admin/v1/security-ai") return STATUS;
+      if (path.startsWith("/api/alerts?")) return {
+        ...ALERTS,
+        items: [ALERT, { ...ALERT, id: 35 }, { ...ALERT, id: 36 }],
+        total: 3,
+        analyses: [
+          { alert_id: 34, status: "PROCESSING", origin: "manual" },
+          { alert_id: 35, status: "PENDING", origin: "automatic" },
+          { alert_id: 36, status: "COMPLETED", summary: "Existing analysis" },
+        ],
+      };
+      return { items: [{ alert_id: 34, status: "COMPLETED", summary: "Finished analysis" }] };
+    });
+    const page = renderPage();
+    await act(async () => {});
+    expect(mockedApi.get).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(mockedApi.get).toHaveBeenLastCalledWith("/api/admin/v1/ai-analyses?alert_ids=34", expect.anything());
+    expect(screen.getByText("Existing analysis")).toBeVisible();
+    expect(screen.getByText("Finished analysis")).toBeVisible();
+    const readCount = mockedApi.get.mock.calls.length;
+    page.unmount();
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(mockedApi.get).toHaveBeenCalledTimes(readCount);
+    expect(mockedApi.post).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
 });

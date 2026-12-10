@@ -5,6 +5,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { usePolling } from "../lib/polling";
 import { api, ApiError } from "../lib/api";
 import type { AlertRow } from "../lib/types";
 import { faNum, fmtAgo, fmtDateTime, severityLabel } from "../lib/format";
@@ -110,82 +111,108 @@ export default function SecurityPage() {
   const [backlogPolicy, setBacklogPolicy] = useState<"future_only" | "recent_unprocessed">("future_only");
   const [backlogLimit, setBacklogLimit] = useState(50);
   const initializedPolicy = useRef(false);
-  const sequence = useRef(0);
+  const analysisVersion = useRef(0);
+  const loadingPage = useRef<AbortSignal | null>(null);
+  const [loadedQuery, setLoadedQuery] = useState("");
+  const [statusError, setStatusError] = useState(false);
+  const [analysesReady, setAnalysesReady] = useState(false);
   const actionInFlight = useRef(false);
   const pageSize = 50;
   const detailId = detail?.id;
 
   useEffect(() => {
-    const timer = setTimeout(() => { setSearch(q.trim()); setPage(0); }, 300);
+    const timer = setTimeout(() => { if (q.trim() !== search) { setSearch(q.trim()); setPage(0); } }, 300);
     return () => clearTimeout(timer);
-  }, [q]);
+  }, [q, search]);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    const version = ++sequence.current;
-    const current = () => !signal?.aborted && version === sequence.current;
+  const detailRef = useRef(detailId);
+  detailRef.current = detailId;
+  const query = `/api/alerts?limit=${pageSize}&offset=${page * pageSize}&group_by_flow=false&include_summary=true&include_analyses=true&compact=true`
+    + (sev === "all" ? "" : `&severity=${sev}`) + (search ? `&q=${encodeURIComponent(search)}` : "")
+    + (aiFilter === "all" ? "" : `&analysis_status=${aiFilter}`);
+
+  const loadStatus = useCallback(async (signal: AbortSignal) => {
     try {
-      setError(null);
-      const sevQ = sev === "all" ? "" : `&severity=${sev}`;
-      const searchQ = search ? `&q=${encodeURIComponent(search)}` : "";
-      const analysisQ = aiFilter === "all" ? "" : `&analysis_status=${aiFilter}`;
-      const [d, status] = await Promise.all([
-        api.get<{ items: AlertRow[]; total: number; severity_counts: { severity: number; count: number }[] }>(
-          `/api/alerts?limit=${pageSize}&offset=${page * pageSize}&group_by_flow=false&include_summary=true${sevQ}${searchQ}${analysisQ}`, { signal },
-        ),
-        api.get<SecurityAIStatus>("/api/admin/v1/security-ai", { signal }).catch(() => null),
-      ]);
-      if (!current()) return;
-      setAlerts(d.items);
-      setTotal(d.total);
-      setSeverityCounts(d.severity_counts);
+      const status = await api.get<SecurityAIStatus>("/api/admin/v1/security-ai", { signal });
+      if (signal.aborted) return;
       setAIStatus(status);
-      if (status && !initializedPolicy.current) {
+      setStatusError(false);
+      if (!initializedPolicy.current) {
         setBacklogPolicy(status.backlog_policy ?? "future_only");
         setBacklogLimit(status.backlog_limit ?? 50);
         initializedPolicy.current = true;
       }
-      let ai: { items: AlertAnalysisRow[] };
-      try {
-        // Keep the open event observable even when a status filter or live
-        // update removes it from this page after an analysis starts.
-        const ids = new Set(d.items.map((a) => a.id));
-        if (detailId !== undefined) ids.add(detailId);
-        ai = ids.size ? await api.get<{ items: AlertAnalysisRow[] }>(
-          `/api/admin/v1/ai-analyses?alert_ids=${[...ids].join(",")}`, { signal },
-        ) : { items: [] };
-        if (!current()) return;
-        setAIError(status ? null : "دریافت وضعیت مدل و تنظیم خودکار ناموفق بود.");
-      } catch (e) {
-        if (!current()) return;
-        setAIError(e instanceof ApiError ? e.detail : "دریافت وضعیت تحلیل ناموفق بود.");
-        return;
-      }
-      const map = new Map<number, AlertAnalysisRow>();
-      for (const row of (ai.items ?? []) as AlertAnalysisRow[]) {
-        if (typeof row?.alert_id === "number") map.set(row.alert_id, row);
-      }
-      setAnalyses(map);
-    } catch (e) {
-      if (!current()) return;
-      setError(
-        e instanceof ApiError ? e.detail
-        : e instanceof Error ? e.message
-        : "خطای ناشناخته",
-      );
+    } catch {
+      if (!signal.aborted) { setStatusError(true); setAIStatus(null); }
     }
-  }, [sev, page, search, aiFilter, detailId]);
+  }, []);
+  usePolling(loadStatus, 15000, true, refreshKey);
 
-  useEffect(() => {
-    let stopped = false;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const refresh = async () => {
-      await load(controller.signal);
-      if (!stopped) timer = setTimeout(refresh, 5000);
-    };
-    void refresh();
-    return () => { stopped = true; controller.abort(); clearTimeout(timer); };
-  }, [load, refreshKey]);
+  const readAnalyses = useCallback(async (ids: number[], signal: AbortSignal, merge = false) => {
+    const version = ++analysisVersion.current;
+    try {
+      const result = ids.length ? await api.get<{ items: AlertAnalysisRow[] }>(
+        `/api/admin/v1/ai-analyses?alert_ids=${ids.join(",")}`, { signal }) : { items: [] };
+      if (signal.aborted || version !== analysisVersion.current) return;
+      setAnalyses(previous => {
+        const next = merge ? new Map(previous) : new Map<number, AlertAnalysisRow>();
+        for (const id of ids) next.delete(id);
+        for (const row of result.items) next.set(row.alert_id, row);
+        return next;
+      });
+      setAnalysesReady(true);
+      setAIError(null);
+    } catch (e) {
+      if (!signal.aborted && version === analysisVersion.current) {
+        setAIError(e instanceof ApiError ? e.detail : "دریافت وضعیت تحلیل ناموفق بود.");
+        setAnalysesReady(false);
+      }
+    }
+  }, []);
+
+  const loadPage = useCallback(async (signal: AbortSignal) => {
+    const version = ++analysisVersion.current;
+    loadingPage.current = signal;
+    try {
+      const data = await api.get<{ items: AlertRow[]; total: number; analyses?: AlertAnalysisRow[];
+        severity_counts: { severity: number; count: number }[] }>(query, { signal });
+      if (signal.aborted) return;
+      setAlerts(data.items);
+      setTotal(data.total);
+      setSeverityCounts(data.severity_counts);
+      setLoadedQuery(query);
+      setError(null);
+      const ids = new Set(data.items.map(a => a.id));
+      const selected = detailRef.current;
+      if (!data.analyses || (selected !== undefined && !ids.has(selected))) {
+        if (selected !== undefined) ids.add(selected);
+        await readAnalyses([...ids], signal);
+      } else if (version === analysisVersion.current) {
+        setAnalyses(new Map(data.analyses.map(row => [row.alert_id, row])));
+        setAIError(null);
+        setAnalysesReady(true);
+      }
+    } catch (e) {
+      if (!signal.aborted) setError(e instanceof Error ? e.message : "دریافت هشدارها ناموفق بود.");
+    } finally {
+      if (loadingPage.current === signal) loadingPage.current = null;
+    }
+  }, [query, readAnalyses]);
+  usePolling(loadPage, 15000, true, refreshKey);
+
+  const visibleIds = loadedQuery === query ? (alerts ?? []).map(a => a.id) : [];
+  if (detailId !== undefined && !visibleIds.includes(detailId)) visibleIds.push(detailId);
+  const idsKey = visibleIds.filter(id => {
+    const row = analyses.get(id);
+    return row?.status === "PROCESSING" ||
+      (row?.status === "PENDING" && (row.origin === "manual" || aiStatus?.auto_enabled !== false));
+  }).join(",");
+  const readVisible = useCallback(async (signal: AbortSignal) => {
+    if (idsKey && (!loadingPage.current || loadingPage.current.aborted)) {
+      await readAnalyses(idsKey.split(",").map(Number), signal, true);
+    }
+  }, [idsKey, readAnalyses]);
+  usePolling(readVisible, 5000, !!idsKey, refreshKey, false);
 
   const toggleAuto = async () => {
     if (!aiStatus || autoBusy) return;
@@ -195,7 +222,7 @@ export default function SecurityPage() {
     try {
       await api.put("/api/admin/v1/security-ai/automatic", { enabled: !aiStatus.auto_enabled,
         backlog_policy: backlogPolicy, backlog_limit: backlogLimit });
-      await load();
+      setRefresh(k => k + 1);
     } catch (e) {
       setActionError(e instanceof ApiError ? e.detail : "تغییر حالت خودکار ناموفق بود.");
     } finally { setAutoBusy(false); }
@@ -209,7 +236,7 @@ export default function SecurityPage() {
     setActionEventId(alertId);
     try {
       await api.post(`/api/admin/v1/ai-analyses/${alertId}/analyze`);
-      await load();
+      setRefresh(k => k + 1);
     } catch (e) {
       setActionError(e instanceof ApiError ? e.detail : "ثبت تحلیل ناموفق بود.");
     } finally { setBusy(null); actionInFlight.current = false; }
@@ -223,16 +250,16 @@ export default function SecurityPage() {
     setActionEventId(alertId);
     try {
       await api.post(`/api/admin/v1/ai-analyses/${alertId}/reanalyze`);
-      await load();
+      setRefresh(k => k + 1);
     } catch (e) {
       setActionError(e instanceof ApiError ? e.detail : "تحلیل مجدد ناموفق بود.");
     } finally {
       setBusy(null);
       actionInFlight.current = false;
     }
-  }, [load]);
+  }, []);
 
-  const filtered = alerts ?? [];
+  const filtered = loadedQuery === query ? alerts ?? [] : [];
 
   const bySev = useMemo(() => {
     return severityCounts.map(({ severity, count }) => ({
@@ -243,7 +270,7 @@ export default function SecurityPage() {
 
   const detailAnalysis = detail ? analyses.get(detail.id) : undefined;
   const detailPaused = detailAnalysis?.status === "PENDING" && detailAnalysis.origin !== "manual" && aiStatus?.auto_enabled === false;
-  const modeError = !!aiError || (aiStatus?.auto_enabled && (!aiStatus.connection.ok || !aiStatus.worker_enabled));
+  const modeError = statusError || !!aiError || (aiStatus?.auto_enabled && (!aiStatus.connection.ok || !aiStatus.worker_enabled));
 
   return (
     <div>
@@ -282,7 +309,7 @@ export default function SecurityPage() {
           <p className="small muted" style={{ marginTop: 12 }}>خاموش‌کردن، کارهای خودکارِ منتظر را متوقف می‌کند. تحلیل‌های شروع‌شده تکمیل می‌شوند و تحلیل دستی همیشه مستقل است.</p>
           {aiStatus && <>
             <div className="row wrap small" style={{ marginTop: 14, gap: 18 }}>
-              <span className={aiStatus.connection.ok ? "badge badge-ok" : "badge badge-danger"}>{aiStatus.connection.ok ? "مدل متصل" : "مدل در دسترس نیست"}</span>
+              <span className={aiStatus.connection.ok ? "badge badge-ok" : "badge badge-danger"}>{aiStatus.connection.ok ? "مدل متصل" : ["unchecked", "stale"].includes(aiStatus.connection.detail) ? "وضعیت اتصال تأیید نشده" : "مدل در دسترس نیست"}</span>
               <bdi className="technical muted">{aiStatus.model}</bdi>
               <span className="muted">خودکار متوقف: {faNum(aiStatus.paused_automatic ?? 0)}</span>
               <span className="muted">بدون درخواست: {faNum(aiStatus.unprocessed ?? 0)}</span>
@@ -298,8 +325,8 @@ export default function SecurityPage() {
               ورودی خودکار به سقف ظرفیت رسیده است. هشدارهای بعدی ذخیره می‌شوند و برای تحلیل تکی یا انتخاب محدود تاریخچه در دسترس‌اند.
             </p>}
           </>}
-          {(aiError || actionError) && <div className="login-error" role="alert">
-            {actionError && actionEventId !== null && <b>هشدار #{faNum(actionEventId)}: </b>}<span>{actionError || aiError}</span>
+          {(aiError || actionError || statusError) && <div className="login-error" role="alert">
+            {actionError && actionEventId !== null && <b>هشدار #{faNum(actionEventId)}: </b>}<span>{actionError || aiError || "دریافت وضعیت مدل و تنظیم خودکار ناموفق بود."}</span>
           </div>}
         </div>
       </section>
@@ -355,7 +382,7 @@ export default function SecurityPage() {
 
       <Card pad={false} title="هشدارهای امنیتی"
         extra={<span className="badge badge-muted">{faNum(filtered.length)} نمایش‌داده‌شده از {faNum(total)}</span>}>
-        {alerts === null && !error ? <SkeletonRows rows={6} />
+        {(alerts === null || loadedQuery !== query) && !error ? <SkeletonRows rows={6} />
           : error ? <ErrorState message={error} onRetry={() => setRefresh((k) => k + 1)} />
             : filtered.length === 0 ? (
               <EmptyState title="هشداری مطابق فیلتر نیست" hint="فیلترها را تغییر دهید یا برای دریافت رویدادهای تازه به‌روزرسانی کنید." />
@@ -385,8 +412,8 @@ export default function SecurityPage() {
                               : <span className="badge badge-warn">allowed</span>}
                         </td>
                         <td onClick={(e) => e.stopPropagation()}>
-                          <AnalysisCell analysis={analyses.get(a.id)} unavailable={!!aiError} paused={aiStatus?.auto_enabled === false && analyses.get(a.id)?.origin !== "manual"} onOpen={() => setDetail(a)} />
-                          <button className="btn ghost" disabled={busy !== null || !!aiError}
+                          <AnalysisCell analysis={analyses.get(a.id)} unavailable={!analysesReady || !!aiError} paused={aiStatus?.auto_enabled === false && analyses.get(a.id)?.origin !== "manual"} onOpen={() => setDetail(a)} />
+                          <button className="btn ghost" disabled={busy !== null || !analysesReady || !!aiError}
                             aria-label={`تحلیل با هوش مصنوعی هشدار ${a.id}`}
                             onClick={() => {
                               const state = analyses.get(a.id)?.status;
@@ -485,7 +512,7 @@ export default function SecurityPage() {
                 {detailAnalysis.job_id && <div className="small technical">job_id={detailAnalysis.job_id}</div>}
               </div>
             )}
-            {!detailAnalysis && !aiError && <button className="btn primary" style={{ marginBottom: 16 }} disabled={busy !== null} onClick={() => { void analyze(detail.id); }}>
+            {!detailAnalysis && analysesReady && !aiError && <button className="btn primary" style={{ marginBottom: 16 }} disabled={busy !== null} onClick={() => { void analyze(detail.id); }}>
               {busy === detail.id ? <><MiniSpinner />ثبت درخواست…</> : "تحلیل تکی این هشدار"}
             </button>}
             {aiError && <div className="login-error" role="alert">وضعیت تحلیل قابل دریافت نیست: {aiError}</div>}

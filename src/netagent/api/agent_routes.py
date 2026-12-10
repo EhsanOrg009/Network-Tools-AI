@@ -12,6 +12,7 @@ illustrative only — they are not runtime data of any particular machine.
 
 from __future__ import annotations
 
+import re
 import hashlib
 import json
 import time
@@ -168,6 +169,49 @@ def enroll(request: Request, body: EnrollRequest) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+_SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:-]{0,127}$")
+
+
+def _parse_monitored_services(raw: str) -> list[str]:
+    out: list[str] = []
+    for part in (raw or "").split(","):
+        name = part.strip()
+        if name and _SERVICE_NAME_RE.fullmatch(name) and name not in out:
+            out.append(name)
+            if len(out) >= 32:
+                break
+    return out
+
+
+def _category_metric_intervals(request: Request, db: Database) -> dict[str, int]:
+    metric_store = getattr(request.app.state, "metric_store", None)
+    if metric_store is None:
+        from netagent.services.metric_store import SqliteMetricStore
+        metric_store = SqliteMetricStore(db)
+    category_map = {
+        "system.cpu.": "cpu",
+        "system.memory.": "memory",
+        "system.swap.": "swap",
+        "system.disk.filesystem.": "filesystem",
+        "system.disk.usage_percent": "filesystem",
+        "system.disk.io.": "disk_io",
+        "network.interface.": "network",
+        "system.service.": "service",
+        "system.sensor.": "sensor",
+    }
+    intervals: dict[str, int] = {}
+    for item in metric_store.list_items(enabled_only=True):
+        cat = item.metadata.get("category") if isinstance(item.metadata, dict) else None
+        if not cat:
+            cat = next((c for prefix, c in category_map.items() if item.key.startswith(prefix)), None)
+        if not cat:
+            continue
+        bounded = max(5, min(86400, int(item.interval_seconds)))
+        if cat not in intervals or bounded < intervals[cat]:
+            intervals[cat] = bounded
+    return intervals
+
+
 @router.post(
     "/heartbeat",
     tags=["Endpoint Agent"],
@@ -231,6 +275,8 @@ def heartbeat(
         "inventory_interval_seconds": settings.agent_inventory_interval_seconds,
         "metrics_enabled": settings.agent_metrics_enabled,
         "metrics_interval_seconds": settings.agent_metrics_interval_seconds,
+        "metric_intervals": _category_metric_intervals(request, db),
+        "monitored_services": _parse_monitored_services(settings.agent_monitored_services),
         "max_metric_payload_bytes": settings.metric_max_payload_bytes,
         "max_task_result_bytes": settings.agent_max_task_result_bytes,
         "task_signing_protocol": 2,

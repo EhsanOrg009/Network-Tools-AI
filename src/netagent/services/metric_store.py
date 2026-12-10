@@ -768,20 +768,32 @@ class SqliteMetricStore:
     def _validate_agent_cardinality(self, agent_id, samples, max_series, max_resources):
         new_series = {(s["metric_key"], s.get("resource_type", "host"), s.get("resource_name", "")) for s in samples}
         new_resources = {(s[1], s[2]) for s in new_series if s[1] != "host"}
-        series_count = self.db._conn.execute("SELECT COUNT(*) FROM metric_series WHERE agent_id=?", (agent_id,)).fetchone()[0]
-        missing_series = sum(not self.db._conn.execute("SELECT 1 FROM metric_series WHERE metric_key=? AND COALESCE(agent_id,'')=? "
-            "AND COALESCE(host_ip,'')='' AND resource_type=? AND resource_name=? LIMIT 1", (key, agent_id, kind, name)).fetchone()
-            for key, kind, name in new_series)
+        existing_rows = self.db._conn.execute(
+            "SELECT metric_key, resource_type, resource_name, host_ip FROM metric_series WHERE agent_id=?",
+            (agent_id,),
+        ).fetchall()
+        series_count = len(existing_rows)
+        existing_native_series = {
+            (r["metric_key"], r["resource_type"], r["resource_name"])
+            for r in existing_rows
+            if not r["host_ip"]
+        }
+        missing_series = len(new_series - existing_native_series)
         if missing_series and series_count + missing_series > max_series:
             raise MetricBatchRejected(["agent metric series limit exceeded"])
-        counts = dict(self.db._conn.execute("SELECT resource_type,COUNT(*) FROM (SELECT resource_type,resource_name FROM metric_series "
-            "WHERE agent_id=? AND resource_type<>'host' GROUP BY resource_type,resource_name) GROUP BY resource_type", (agent_id,)).fetchall())
-        missing_resources = {(kind, name) for kind, name in new_resources if not self.db._conn.execute(
-            "SELECT 1 FROM metric_series WHERE agent_id=? AND resource_type=? AND resource_name=? LIMIT 1", (agent_id, kind, name)).fetchone()}
-        if missing_resources and sum(counts.values()) + len(missing_resources) > max_resources:
+        existing_resources: set[tuple[str, str]] = set()
+        counts: dict[str, int] = {}
+        for r in existing_rows:
+            if r["resource_type"] != "host":
+                pair = (r["resource_type"], r["resource_name"])
+                if pair not in existing_resources:
+                    existing_resources.add(pair)
+                    counts[r["resource_type"]] = counts.get(r["resource_type"], 0) + 1
+        missing_resources = new_resources - existing_resources
+        if missing_resources and len(existing_resources) + len(missing_resources) > max_resources:
             raise MetricBatchRejected(["agent metric resource limit exceeded"])
         for category, limit in RESOURCE_LIMITS.items():
-            added = sum(kind == category for kind, name in missing_resources)
+            added = sum(kind == category for kind, _ in missing_resources)
             if added and counts.get(category, 0) + added > limit:
                 raise MetricBatchRejected([f"agent {category} resource limit exceeded"])
 
@@ -931,3 +943,48 @@ class SqliteMetricStore:
             observations = self.query_history(metric_key=metric_key, agent_id=agent_id, resource_name=resource_name,
                                                since_epoch=since_epoch, until_epoch=until_epoch, points=points)
         return counter_rates(observations)
+
+    def latest_counter_rates(
+        self, series_ids: Sequence[int], *, since_epoch: float, until_epoch: float
+    ) -> dict[int, float | None]:
+        """Compute current instantaneous rates for multiple counter series in one indexed query."""
+        unique_ids = sorted({int(sid) for sid in series_ids if sid is not None})
+        if not unique_ids:
+            return {}
+        start = _finite_number(since_epoch, "since_epoch")
+        end = _finite_number(until_epoch, "until_epoch")
+        if end < start:
+            raise ValueError("rate range must be ordered")
+        bounded_start = max(start, end - 168 * 3600)
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self.db.read_connection() as reader:
+            rows = reader.execute(
+                f"""
+                SELECT id, series_id, ts, ts_epoch, value_numeric, metadata_json
+                FROM (
+                    SELECT id, series_id, ts, ts_epoch, value_numeric, metadata_json,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY series_id ORDER BY ts_epoch DESC, id DESC
+                           ) AS position
+                    FROM metric_samples
+                    WHERE series_id IN ({placeholders}) AND ts_epoch >= ? AND ts_epoch <= ?
+                )
+                WHERE position <= 2
+                """,
+                [*unique_ids, bounded_start, end],
+            ).fetchall()
+        grouped: dict[int, list[dict[str, Any]]] = {sid: [] for sid in unique_ids}
+        for r in rows:
+            grouped[int(r["series_id"])].append({
+                "id": r["id"],
+                "series_id": r["series_id"],
+                "ts": r["ts"],
+                "ts_epoch": float(r["ts_epoch"]),
+                "value_numeric": r["value_numeric"],
+                "metadata": json.loads(r["metadata_json"]) if r["metadata_json"] else {},
+            })
+        out: dict[int, float | None] = {}
+        for sid, samples in grouped.items():
+            rates = counter_rates(samples)
+            out[sid] = rates[-1]["rate_per_sec"] if rates else None
+        return out

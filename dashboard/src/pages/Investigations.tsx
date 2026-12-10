@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../lib/api";
+import { usePolling } from "../lib/polling";
 import type { AgentSummary, HostRow, Investigation } from "../lib/types";
 import { faNum, fmtAgo, fmtDateTime } from "../lib/format";
 import { Card, Dialog, EmptyState, ErrorState, SkeletonRows, StatusPill, TechChip } from "../components/ui";
@@ -227,19 +228,56 @@ export default function InvestigationsPage() {
   const [items, setItems] = useState<Investigation[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<Investigation | null>(null);
+  const [detailFull, setDetailFull] = useState<Investigation | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [refreshKey, setRefresh] = useState(0);
 
-  const load = useCallback(async () => {
+  useEffect(() => {
+    if (!detail) {
+      setDetailFull(null);
+      setDetailLoading(false);
+      setDetailError(null);
+      return;
+    }
+    if (detail.report_text !== undefined || detail.evidence !== undefined) {
+      setDetailFull(detail);
+      setDetailLoading(false);
+      setDetailError(null);
+      return;
+    }
+    const controller = new AbortController();
+    setDetailFull(null);
+    setDetailLoading(true);
+    setDetailError(null);
+    void (async () => {
+      try {
+        const full = await api.get<Investigation>(`/api/investigations/${detail.id}`, { signal: controller.signal });
+        if (!controller.signal.aborted) setDetailFull(full);
+      } catch (e) {
+        if (!controller.signal.aborted) {
+          setDetailError(e instanceof ApiError ? e.detail : e instanceof Error ? e.message : "بارگیری گزارش بررسی ناموفق بود.");
+        }
+      } finally {
+        if (!controller.signal.aborted) setDetailLoading(false);
+      }
+    })();
+    return () => controller.abort();
+  }, [detail]);
+
+  const load = useCallback(async (signal: AbortSignal) => {
     try {
-      setError(null);
-      const d = await api.get<{ items: Investigation[] }>("/api/investigations?limit=100");
-      setItems(d.items);
+      const d = await api.get<{ items: Investigation[] }>("/api/investigations?limit=100", { signal });
+      if (!signal.aborted) {
+        setItems(d.items);
+        setError(null);
+      }
     } catch (e) {
-      setError(e instanceof ApiError ? e.detail : e instanceof Error ? e.message : "خطای ناشناخته");
+      if (!signal.aborted) setError(e instanceof ApiError ? e.detail : e instanceof Error ? e.message : "خطای ناشناخته");
     }
   }, []);
 
-  useEffect(() => { void load(); }, [load, refreshKey]);
+  usePolling(load, 0, false, refreshKey);
 
   return (
     <div>
@@ -290,31 +328,43 @@ export default function InvestigationsPage() {
             )}
       </Card>
 
-      {detail && (
-        <Dialog title={`گزارش بررسی #${detail.id}`} onClose={() => setDetail(null)} wide>
+      {detail && (() => {
+        const active = detailFull ?? detail;
+        const rawEvidence = active.evidence;
+        const evidenceCount = Array.isArray(rawEvidence)
+          ? rawEvidence.length
+          : rawEvidence && typeof rawEvidence === "object"
+            ? Object.keys(rawEvidence).length
+            : 0;
+        return (
+        <Dialog title={`گزارش بررسی #${active.id}`} onClose={() => setDetail(null)} wide>
             <div className="row" style={{ marginBottom: 10, gap: 10 }}>
-              <StatusPill state={detail.status} />
+              <StatusPill state={active.status} />
             </div>
             <dl className="two-col-defs small">
-              <dt>هدف</dt><dd><TechChip>{detail.target_ip ?? "—"}</TechChip></dd>
-              <dt>پرسش</dt><dd>{detail.question ?? "—"}</dd>
-              <dt>شروع</dt><dd>{fmtDateTime(detail.created_at)}</dd>
-              <dt>پایان</dt><dd>{fmtDateTime(detail.finished_at)}</dd>
-              <dt>ابزارهای استفاده‌شده</dt><dd>{detail.iterations ?? "—"} فراخوانی</dd>
-              {detail.error && (<><dt>خطا</dt><dd className="small" style={{ color: "var(--danger)" }}>{detail.error}</dd></>)}
+              <dt>هدف</dt><dd><TechChip>{active.target_ip ?? "—"}</TechChip></dd>
+              <dt>پرسش</dt><dd>{active.question ?? "—"}</dd>
+              <dt>شروع</dt><dd>{fmtDateTime(active.created_at)}</dd>
+              <dt>پایان</dt><dd>{fmtDateTime(active.finished_at)}</dd>
+              <dt>ابزارهای استفاده‌شده</dt><dd>{active.iterations != null ? `${faNum(active.iterations)} فراخوانی` : "—"}</dd>
+              {active.error && (<><dt>خطا</dt><dd className="small" style={{ color: "var(--danger)" }}>{active.error}</dd></>)}
             </dl>
             <div className="divider" />
-            {detail.report_text ? (
+            {detailLoading ? (
+              <SkeletonRows rows={3} />
+            ) : detailError ? (
+              <ErrorState message={detailError} />
+            ) : active.report_text ? (
               <pre className="code-block" style={{ maxHeight: 320, whiteSpace: "pre-wrap", direction: "rtl", textAlign: "start" }}>
-                {detail.report_text}
+                {active.report_text}
               </pre>
             ) : (
               <EmptyState title="گزارش نهایی ثبت نشده" />
             )}
-            {detail.evidence && detail.evidence.length > 0 && (
+            {evidenceCount > 0 && (
               <details style={{ marginTop: 10 }}>
-                <summary className="small muted" style={{ cursor: "pointer" }}>شواهد جمع‌آوری‌شده ({detail.evidence.length})</summary>
-                <pre className="code-block" style={{ marginTop: 8, maxHeight: 260 }}>{JSON.stringify(detail.evidence, null, 2)}</pre>
+                <summary className="small muted" style={{ cursor: "pointer" }}>شواهد جمع‌آوری‌شده ({faNum(evidenceCount)})</summary>
+                <pre className="code-block" style={{ marginTop: 8, maxHeight: 260 }}>{JSON.stringify(rawEvidence, null, 2)}</pre>
               </details>
             )}
             <div className="row" style={{ marginTop: 14 }}>
@@ -322,7 +372,8 @@ export default function InvestigationsPage() {
               <button className="btn ghost" onClick={() => setDetail(null)}>بستن</button>
             </div>
         </Dialog>
-      )}
+        );
+      })()}
     </div>
   );
 }

@@ -105,7 +105,17 @@ export default function DiscoveryPage() {
       const inside = filteredHosts.filter((h) => ipInCidr(h.ip, subnet.cidr));
       return { subnet, hosts: inside.slice(0, 8), extra: Math.max(0, inside.length - 8) };
     });
-  }, [observedSubnets, filteredHosts, agents]);
+  }, [observedSubnets, filteredHosts]);
+
+  const activeAgentIps = useMemo(() => {
+    const s = new Set<string>();
+    for (const a of agents ?? []) {
+      if (a.status === "active") {
+        for (const ip of a.claimed_ips ?? []) s.add(ip.split("/")[0]);
+      }
+    }
+    return s;
+  }, [agents]);
 
   const authorizedSet = useMemo(() => {
     const s = new Set<string>();
@@ -225,7 +235,7 @@ export default function DiscoveryPage() {
                       </div>
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
                         {hs.map((h) => {
-                          const isAgent = (agents ?? []).some((a) => a.status === "active" && (a.claimed_ips ?? []).includes(h.ip));
+                          const isAgent = activeAgentIps.has(h.ip);
                           return (
                             <span key={h.ip} className={`badge ${isAgent ? "badge-ok" : "badge-muted"}`} title={h.hostname ?? ""}>
                               {isAgent && <span className="dot pulse" />}

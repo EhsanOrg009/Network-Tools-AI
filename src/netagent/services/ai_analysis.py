@@ -29,7 +29,10 @@ from typing import Any
 
 from netagent.agent.llm_client import (
     LLMClient,
+    LLMContextTooLong,
     LLMBusy,
+    LLMTimeout,
+    LLMTruncated,
     LLMUnavailable,
 )
 from netagent.config import Settings
@@ -37,6 +40,7 @@ from netagent.database import Database
 from netagent.schemas import AlertAnalysis
 from pydantic import ValidationError
 from netagent.services.ai_activity import ActivityTrace, traced_chat
+from netagent.services.job_control import JobCancelled, JobContext, JobTimedOut, current_job
 from netagent.services.actions import propose_investigation
 from netagent.services.knowledge import memory_context_block, retrieve_memories
 
@@ -93,10 +97,8 @@ def _pydantic_error_digest(exc: ValidationError) -> list[str]:
     return digests
 
 
-log = logging.getLogger("netagent.ai_analysis")
-
-PROMPT_VERSION = "alert-analysis-v3"
-BATCH_PROMPT_VERSION = "alert-analysis-batch-v3"
+PROMPT_VERSION = "alert-analysis-v4"
+BATCH_PROMPT_VERSION = "alert-analysis-batch-v4"
 
 _MAX_EVIDENCE_CHARS = 4000
 _MAX_ALERT_FIELDS = 1200  # per-field bound for untrusted strings
@@ -141,7 +143,7 @@ def _evidence_json(alert: dict[str, Any], max_chars: int) -> str:
         if isinstance(evidence[key], str):
             evidence[key] = evidence[key][:128]
     while True:
-        blob = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
+        blob = json.dumps(evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         if len(blob) <= max_chars:
             return blob
         # Retain IDs, addresses, ports, severity and protocol values. Large
@@ -263,9 +265,8 @@ class AlertAnalysisWorker:
         self.llm = llm
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._failure_streak = 0
-        self._batch_consecutive_failures = 0
         self._next_probe = 0.0
+        self._provider_was_offline = False
         self._intel_turn = True
         self._endpoint_turn = True
 
@@ -425,31 +426,24 @@ class AlertAnalysisWorker:
 
     def _analyze_single(self, row: dict[str, Any]) -> None:
         """Single-alert path (also the fallback for uncovered batch items)."""
-        alert = self.db.get_alert(row["alert_id"])
+        alert = self.db.get_alert(row["alert_id"], include_raw=False)
         if alert is None:
-            self.db.fail_alert_analysis(row["alert_id"], error="alert vanished from database")
+            self.db.fail_alert_analysis(row["alert_id"], claim=row["claim"], error="alert vanished from database")
             return
-        alert.pop("raw_json", None)
         trace = ActivityTrace(
             self.db, task_type="alert_analysis", model=self.llm.model,
-            refs=[{"alert_id": row["alert_id"], "severity": alert.get("severity")}],
+            refs=[self._job_ref(row) | {"severity": alert.get("severity")}],
             prompt_version=PROMPT_VERSION,
-            context_summary=ActivityTrace.context_digest({
-                k: alert.get(k) for k in _ALERT_FIELDS
-            }),
+            context_summary=ActivityTrace.context_digest({"alert_id": row["alert_id"], "signature_id": alert.get("signature_id")}),
         )
-        memories_text, allowed_mem_ids = self._memory_context_for(alert)
-        if memories_text:
-            trace.mark("CONTEXT_PREPARED", context_summary=(
-                memories_text + "\n" + trace.context_digest({
-                    k: alert.get(k) for k in _ALERT_FIELDS
-                })
-            ))
         try:
+            memories_text, allowed_mem_ids = self._memory_context_for(alert)
+            trace.mark("CONTEXT_PREPARED")
             text = self._chat_with_structured_fallback(
                 lambda rf: traced_chat(
                     self.llm, build_analysis_messages(alert, memories_text),
                     trace=trace, response_format=rf,
+                    before_dispatch=lambda: self.db.mark_alert_dispatch([row["alert_id"]], row["claim"]),
                 ),
                 ANALYSIS_SCHEMA, "alert_analysis",
             )
@@ -469,38 +463,54 @@ class AlertAnalysisWorker:
                     + "; ".join(_pydantic_error_digest(exc))
                 ) from exc
             analysis = self._sanitize_memories_used(analysis, allowed_mem_ids)  # type: ignore[arg-type]
-            self.db.complete_alert_analysis(
-                row["alert_id"],
+            saved = self.db.complete_alert_analysis(
+                row["alert_id"], claim=row["claim"],
                 analysis=analysis.model_dump(),
                 model=self.llm.model,
                 prompt_version=PROMPT_VERSION,
                 duration_ms=self._duration_ms(row),
                 memories_used=analysis.memories_used,  # type: ignore[union-attr]
             )
+            if not saved:
+                trace.fail("claim superseded before persistence")
+                return
             trace.mark("PERSISTED")
             trace.complete(outcome_summary=f"{analysis.importance}: {analysis.summary}")
-            self._failure_streak = 0
             self._maybe_propose_followup(row["alert_id"], alert, analysis)  # type: ignore[arg-type]
         except LLMUnavailable as exc:
             error = f"{exc.__class__.__name__}: {exc}"
-            self._defer_provider(row, exc)
-            trace.deferred()
-            trace.fail(error, timeout="timeout" in error.lower())
+            if self._defer_provider(row, exc):
+                trace.deferred()
+            trace.fail(error, timeout=isinstance(exc, LLMTimeout))
         except Exception as exc:  # store precise failure; row becomes FAILED
-            self.db.fail_alert_analysis(
-                row["alert_id"], error=f"{exc.__class__.__name__}: {exc}"
-            )
-            self._failure_streak = min(self._failure_streak + 1, 10)
-            trace.fail(f"{exc.__class__.__name__}: {exc}")
+            self.db.fail_alert_analysis(row["alert_id"], claim=row["claim"], error=f"{type(exc).__name__}: {exc}",
+                                        terminal=isinstance(exc, (JobCancelled, JobTimedOut)),
+                                        delay_seconds=self.settings.ai_analysis_poll_seconds * 2 ** min(row["attempts"], 6))
+            trace.fail(f"{exc.__class__.__name__}: {exc}", timeout=isinstance(exc, JobTimedOut))
 
-    def _defer_provider(self, row: dict[str, Any], exc: LLMUnavailable) -> None:
-        self._failure_streak = min(self._failure_streak + 1, 10)
-        delay = min(600, self.settings.ai_analysis_poll_seconds * 2 ** min(row.get("provider_failures", 0) + 1, 7))
-        if "timeout" in type(exc).__name__.lower() or isinstance(exc, LLMBusy):
+    @staticmethod
+    def _job_ref(row):
+        wait = datetime.fromisoformat(row["started_at"]) - datetime.fromisoformat(row["created_at"])
+        return {"alert_id": row["alert_id"], "job_id": row["job_id"],
+                "queue_wait_ms": max(0, round(wait.total_seconds() * 1000)),
+                "retry_count": row["attempts"] + row["provider_failures"]}
+
+    def _defer_provider(self, row, exc, *, batch=False) -> bool:
+        error = f"{type(exc).__name__}: {exc}"
+        split_batch = batch and isinstance(exc, (LLMContextTooLong, LLMTruncated))
+        if not split_batch and (not exc.retryable or isinstance(exc, LLMTruncated)):
+            self.db.fail_alert_analysis(row["alert_id"], claim=row["claim"], error=error, terminal=True)
+            return False
+        delay = max(getattr(exc, "retry_after", 0),
+                    min(600, self.settings.ai_analysis_poll_seconds * 2 ** min(row["provider_failures"] + 1, 7)))
+        if isinstance(exc, LLMTimeout) and exc.cooldown:
             delay = max(delay, self.settings.llm_timeout_cooldown_seconds)
-        self.db.defer_alert_analysis(row["alert_id"], error=f"{type(exc).__name__}: {exc}",
-                                     delay_seconds=delay, count_failure=not isinstance(exc, LLMBusy),
+        if isinstance(exc, LLMBusy):
+            delay = max(delay, getattr(self.llm, "cooldown_remaining", 0))
+        self.db.defer_alert_analysis(row["alert_id"], claim=row["claim"], error=error, delay_seconds=delay,
+                                     count_failure=not isinstance(exc, LLMBusy),
                                      max_attempts=self.settings.ai_analysis_max_attempts)
+        return isinstance(exc, LLMBusy) or row["provider_failures"] + 1 < self.settings.ai_analysis_max_attempts
 
     def process_one(self) -> bool:
         from netagent.services.endpoint_analysis import process_one as process_endpoint
@@ -531,7 +541,6 @@ class AlertAnalysisWorker:
             )
         except Exception:
             log.exception("failed to claim an analysis batch")
-            self._failure_streak = min(self._failure_streak + 1, 10)
             return False
         if not batch:
             return not self._intel_turn and intel_worker.process(self)
@@ -542,14 +551,15 @@ class AlertAnalysisWorker:
 
         # fetch full alert payloads; drop vanished ones
         alerts: list[dict[str, Any]] = []
+        alerts_by_id: dict[int, dict[str, Any]] = {}
         rows_by_id: dict[int, dict[str, Any]] = {}
         for row in batch:
-            alert = self.db.get_alert(row["alert_id"])
+            alert = self.db.get_alert(row["alert_id"], include_raw=False)
             if alert is None:
-                self.db.fail_alert_analysis(row["alert_id"], error="alert vanished from database")
+                self.db.fail_alert_analysis(row["alert_id"], claim=row["claim"], error="alert vanished from database")
                 continue
-            alert.pop("raw_json", None)
             alerts.append(alert)
+            alerts_by_id[alert["id"]] = alert
             rows_by_id[alert["id"]] = row
         if not alerts:
             return True
@@ -559,7 +569,7 @@ class AlertAnalysisWorker:
 
         trace = ActivityTrace(
             self.db, task_type="alert_analysis_batch", model=self.llm.model,
-            refs=[{"alert_id": a["id"]} for a in alerts],
+            refs=[self._job_ref(row) for row in rows_by_id.values()],
             prompt_version=BATCH_PROMPT_VERSION,
             context_summary=ActivityTrace.context_digest({
                 k: a.get(k) for a in alerts for k in ("src_ip", "signature_id")
@@ -570,14 +580,15 @@ class AlertAnalysisWorker:
         # memory scope: only knowledge that legitimately matches EVERY member
         # of the group is injected — an agent- or host-scoped memory that fits
         # alerts[0] must never leak into the analysis of another alert
-        memories_text, allowed_mem_ids, batch_mem_notes = self._batch_memory_context(alerts)
-
+        done_ids: set[int] = set()
         try:
+            memories_text, allowed_mem_ids, batch_mem_notes = self._batch_memory_context(alerts)
             text = self._chat_with_structured_fallback(
                 lambda rf: traced_chat(
                     self.llm,
                     build_batch_analysis_messages(alerts, memories_text=memories_text),
                     trace=trace, response_format=rf,
+                    before_dispatch=lambda: self.db.mark_alert_dispatch(list(rows_by_id), batch[0]["claim"]),
                 ),
                 BATCH_SCHEMA, "alert_analysis_batch",
             )
@@ -585,7 +596,6 @@ class AlertAnalysisWorker:
             results = data.get("results")
             if not isinstance(results, list):
                 raise ValueError("batch_results_missing: output has no 'results' array")
-            done_ids: set[int] = set()
             seen_ids: set[int] = set()
             notes: list[str] = list(batch_mem_notes)
             for item in results:
@@ -593,7 +603,7 @@ class AlertAnalysisWorker:
                     notes.append("batch_invalid_item: آیتم غیرشیء حذف شد")
                     continue
                 alert_id = item.get("alert_id")
-                if not isinstance(alert_id, int):
+                if type(alert_id) is not int:
                     notes.append("batch_invalid_item: alert_id عدد صحیح نیست")
                     continue
                 if alert_id not in rows_by_id:
@@ -616,8 +626,8 @@ class AlertAnalysisWorker:
                         f"schema_validation_failed (#{alert_id}): {exc.error_count()} ایراد؛ ارجاع به تکی"
                     )
                     continue
-                self.db.complete_alert_analysis(
-                    alert_id,
+                saved = self.db.complete_alert_analysis(
+                    alert_id, claim=rows_by_id[alert_id]["claim"],
                     analysis=analysis.model_dump(),
                     model=self.llm.model,
                     prompt_version=BATCH_PROMPT_VERSION,
@@ -625,51 +635,37 @@ class AlertAnalysisWorker:
                     memories_used=analysis.memories_used,  # type: ignore[union-attr]
                 )
                 seen_ids.add(alert_id)
-                done_ids.add(alert_id)
-            self._failure_streak = 0
+                if saved:
+                    done_ids.add(alert_id)
+                    self._maybe_propose_followup(alert_id, alerts_by_id[alert_id], analysis)  # type: ignore[arg-type]
             note_tail = (f"؛ ملاحظات: {' | '.join(notes[:4])}" if notes else "")
-            trace.complete(outcome_summary=(
-                f"تحلیل گروهی: {len(done_ids)} نتیجه مستقل از {len(alerts)} "
-                f"هشدار؛ {len(rows_by_id) - len(done_ids)} مورد به تکی ارجاع شد."
-                + note_tail
-            ))
+            if len(done_ids) != len(rows_by_id):
+                trace.fail(f"incomplete batch: persisted {len(done_ids)} of {len(rows_by_id)} results")
+            else:
+                trace.complete(outcome_summary=(
+                    f"تحلیل گروهی: {len(done_ids)} نتیجه مستقل از {len(alerts)} "
+                    "هشدار." + note_tail
+                ))
         except LLMUnavailable as exc:
             error = f"{exc.__class__.__name__}: {exc}"
-            for alert_id in rows_by_id:
-                self._defer_provider(rows_by_id[alert_id], exc)
-            trace.deferred()
-            trace.fail(error, timeout="timeout" in error.lower())
-            self._failure_streak += 1
+            deferred = [self._defer_provider(row, exc, batch=True) for row in rows_by_id.values()]
+            if any(deferred):
+                trace.deferred()
+            trace.fail(error, timeout=isinstance(exc, LLMTimeout))
+            return True
+        except (JobCancelled, JobTimedOut) as exc:
+            for aid in rows_by_id.keys() - done_ids:
+                self.db.fail_alert_analysis(aid, claim=rows_by_id[aid]["claim"], error=str(exc), terminal=True)
+            trace.fail(str(exc), timeout=isinstance(exc, JobTimedOut))
             return True
         except Exception as exc:
-            batch_mode_broken = self._batch_consecutive_failures >= 2
-            self._batch_consecutive_failures += 1
-            self._failure_streak = min(self._failure_streak + 1, 10)
-            if batch_mode_broken:
-                # batching itself is failing (e.g. the model cannot follow the
-                # shape) → analyze every group member individually instead
-                for alert_id in sorted(rows_by_id):
-                    self._analyze_single(rows_by_id[alert_id])
-                trace.complete(outcome_summary=(
-                    "دنباله‌ی گروهی نامعتبر بود؛ همه‌ی اعضا به‌صورت تکی تحلیل شدند."
-                ))
-                self._batch_consecutive_failures = 0
-                return True
-            error = f"{exc.__class__.__name__}: {exc}"
-            for alert_id in rows_by_id:
-                self.db.fail_alert_analysis(alert_id, error=error)
-            trace.fail(error)
-            return True
-        # uncovered alerts get their own single analysis — nothing is dropped
-        left_open = False
-        for alert_id in sorted(rows_by_id):
-            if alert_id not in done_ids:
-                self._analyze_single(rows_by_id[alert_id])
-                left_open = True
-        if left_open:
-            trace.complete(outcome_summary=(
-                f"تحلیل گروهی: {len(done_ids)} نتیجه مستقل؛ بقیه تک‌به‌تک تحلیل شدند."
-            ))
+            trace.fail(f"{type(exc).__name__}: batch processing failed")
+        # Yield after one generation. The retained batch_id forces each
+        # uncovered member through the single-alert path on a later claim.
+        for alert_id in rows_by_id.keys() - done_ids:
+            self.db.defer_alert_analysis(
+                alert_id, claim=rows_by_id[alert_id]["claim"], count_failure=False, delay_seconds=0,
+                max_attempts=self.settings.ai_analysis_max_attempts, error="batch missing a valid result; queued individually")
         return True
 
     # -- loop ---------------------------------------------------------------------
@@ -680,23 +676,29 @@ class AlertAnalysisWorker:
                 # Cheap connection/model probes rearm an exhausted outage cycle.
                 if isinstance(self.llm, LLMClient) and time.monotonic() >= self._next_probe:
                     self._next_probe = time.monotonic() + 60
-                    if self.llm.connection_status()["ok"]:
+                    online = self.llm.connection_status()["ok"]
+                    if online and self._provider_was_offline:
                         from netagent.services.intelligence.worker import provider_available
                         provider_available(self.db.intel)
                         self.db.retry_provider_analyses(max_attempts=self.settings.ai_analysis_max_attempts,
                                                        capacity=self.settings.ai_analysis_backlog_limit)
-                worked = self.process_one()
-                if worked and self._failure_streak == 0:
+                    self._provider_was_offline = not online
+                if isinstance(self.llm, LLMClient) and self.llm.cooldown_remaining > 0:
+                    self._stop.wait(min(self.llm.cooldown_remaining, self.settings.ai_analysis_poll_seconds))
+                    continue
+                if isinstance(self.llm, LLMClient) and self.llm.generation_in_progress:
+                    self._stop.wait(self.settings.ai_analysis_poll_seconds)
+                    continue
+                token = current_job.set(JobContext(self._stop))
+                try:
+                    worked = self.process_one()
+                finally:
+                    current_job.reset(token)
+                if worked:
                     continue  # drain the queue promptly
             except Exception:  # pragma: no cover - loop must never die
                 log.exception("alert analysis loop error")
-                self._failure_streak = min(self._failure_streak + 1, 10)
-            # Back off when the model keeps failing (offline): the queue stays
-            # and is retried with delay, forever bounded.
-            delay = self.settings.ai_analysis_poll_seconds
-            if self._failure_streak:
-                delay = min(120.0, self.settings.ai_analysis_poll_seconds * (2 ** min(self._failure_streak, 6)))
-            self._stop.wait(delay)
+            self._stop.wait(self.settings.ai_analysis_poll_seconds)
 
     def start(self) -> None:
         if self._thread is not None:

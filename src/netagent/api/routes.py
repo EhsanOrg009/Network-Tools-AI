@@ -547,7 +547,9 @@ def list_alerts(
     q: str | None = Query(None, max_length=200, description="جست‌وجوی متنی در امضا و IP همهٔ هشدارها، پیش از صفحه‌بندی."),
     analysis_status: Literal["PENDING", "PROCESSING", "COMPLETED", "FAILED", "none"] | None = Query(
         None, description="وضعیت تحلیل؛ PENDING شامل ورودی خودکار متوقف و none یعنی بدون درخواست است."),
+    include_analyses: bool = Query(False, description="وضعیت و نتیجهٔ ذخیره‌شدهٔ هشدارهای همین صفحه."),
     include_summary: bool = Query(False, description="تفکیک شدت تمام هشدارهای مطابق فیلتر را اضافه می‌کند؛ فقط خواندنی."),
+    compact: bool = Query(False, description="هشدارهای صفحه را بدون فرادادهٔ خام برمی‌گرداند."),
     ip: str | None = Query(
         None,
         description="فیلتر بر اساس IP مبدأ یا مقصد (IPv4/IPv6؛ اختیاری).",
@@ -585,17 +587,21 @@ def list_alerts(
                    since_epoch=parse_iso_epoch(since) if since else None,
                    until_epoch=parse_iso_epoch(until) if until else None,
                    q=q, analysis_status=analysis_status)
-    items, total = db.query_alerts(**filters, limit=limit, offset=offset)
+    items, total, severity_counts = db.query_alert_page(
+        **filters, limit=limit, offset=offset, include_summary=include_summary, compact=compact,
+    )
     response: dict[str, Any] = {
         "items": items, "total": total, "limit": limit, "offset": offset,
         "note": "هشدار = تطابق قانون؛ اثبات قطعی حمله نیست. action=allowed یعنی بسته عبور کرده.",
     }
+    if include_analyses:
+        response["analyses"] = db.analyses_for_alerts([row["id"] for row in items])
     if group_by_flow:
         response["grouped_by_flow_and_rule"] = db.alert_flow_summary(
             **filters, limit=min(limit, 100)
         )
     if include_summary:
-        response["severity_counts"] = db.filtered_alert_severity_counts(**filters)
+        response["severity_counts"] = severity_counts
     return response
 
 

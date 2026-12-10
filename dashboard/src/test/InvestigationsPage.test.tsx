@@ -72,3 +72,47 @@ it("reports suggestion lookup errors and permits a retry without starting an inv
   await waitFor(() => expect(screen.queryByText(/فهرست میزبان در دسترس نیست/)).not.toBeInTheDocument());
   expect(api.post).not.toHaveBeenCalled();
 });
+
+it("loads full report text and object-shaped evidence when opening an investigation row", async () => {
+  vi.mocked(api.get).mockImplementation(async (path) => {
+    if (path.startsWith("/api/investigations?limit=")) {
+      return {
+        items: [{
+          id: 7,
+          created_at: "2026-12-09T10:00:00Z",
+          finished_at: "2026-12-09T10:01:00Z",
+          trigger: "api",
+          target_ip: "192.0.2.10",
+          question: "بررسی ارتباط",
+          status: "completed",
+          confidence: "medium",
+          iterations: 2,
+          error: null,
+        }],
+      };
+    }
+    if (path === "/api/investigations/7") {
+      return {
+        id: 7,
+        created_at: "2026-12-09T10:00:00Z",
+        finished_at: "2026-12-09T10:01:00Z",
+        trigger: "api",
+        target_ip: "192.0.2.10",
+        question: "بررسی ارتباط",
+        status: "completed",
+        confidence: "medium",
+        iterations: 2,
+        error: null,
+        report_text: "گزارش کامل دوازده‌بخشی میزبان",
+        evidence: { target_ip: "192.0.2.10", monitor_interface: "wlo1" },
+      };
+    }
+    return { items: [] };
+  });
+  render(<InvestigationsPage />);
+  const cell = await screen.findByText("192.0.2.10");
+  fireEvent.click(cell);
+  await screen.findByText("گزارش کامل دوازده‌بخشی میزبان");
+  expect(screen.getByText(/شواهد جمع‌آوری‌شده/)).toBeInTheDocument();
+  expect(api.get).toHaveBeenCalledWith("/api/investigations/7", expect.anything());
+});

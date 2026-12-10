@@ -46,13 +46,11 @@ def build_health(
     agents_summary: dict[str, Any] = {"active": 0, "stale": 0, "revoked": 0, "total": 0}
     auto_networks: list[dict[str, Any]] = []
     try:
-        from netagent.services.agents import agent_public_view
         from netagent.services.discovery import auto_discovery_eligible_networks
 
-        agents = [agent_public_view(a, settings) for a in db.list_agents(limit=1000)]
-        agents_summary["total"] = len(agents)
-        for a in agents:
-            agents_summary[a["status"]] = agents_summary.get(a["status"], 0) + 1
+        agents_summary = db.agent_status_counts(
+            stale_before_epoch=settings.agent_stale_threshold_epoch()
+        )
         if settings.auto_discovery_enabled:
             auto_networks = [
                 {"cidr": e["cidr"], "reporting_agents": len(e["reporting_agents"])}
@@ -67,7 +65,7 @@ def build_health(
         "llm": {
             "ok": llm_ok,
             "detail": llm_detail,
-            "base_url": settings.llm_base_url,
+            "base_url": settings.public_llm_url(),
             "model": settings.llm_model,
         },
         "monitor_thread": {"ok": True, "running": monitor_running},

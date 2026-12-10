@@ -5,7 +5,10 @@ import type { Overview, EnrollmentRequest } from "../lib/types";
 import { faNum, fmtAgo, fmtDateTime } from "../lib/format";
 import { StatCard, Card, EmptyState, ErrorState, Skeleton, StatusPill } from "../components/ui";
 import { BarList, CHART_COLORS, Donut, TrendChart } from "../components/charts";
-import { IconAgents, IconGauge, IconShield, IconWifi, IconInbox, IconTerminal, IconHeartbeat, IconChevron } from "../components/icons";
+import {
+  IconAgents, IconGauge, IconShield, IconWifi, IconInbox,
+  IconTerminal, IconHeartbeat, IconChevron, IconDownload
+} from "../components/icons";
 import { severityLabel } from "../lib/format";
 import { CommandCenter } from "../components/CommandCenter";
 import { usePolling } from "../lib/polling";
@@ -16,6 +19,7 @@ export default function OverviewPage() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshKey, setRefresh] = useState(0);
+  const [exporting, setExporting] = useState(false);
 
   const load = useCallback(async (signal: AbortSignal) => {
     setLoading(true);
@@ -33,6 +37,26 @@ export default function OverviewPage() {
   }, []);
 
   usePolling(load, 15000, true, refreshKey);
+
+  const handleExport = async () => {
+    try {
+      setExporting(true);
+      const res = await api.get<Record<string, unknown>>("/api/dashboard/v1/export-report");
+      const blob = new Blob([JSON.stringify(res, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `netagent-report-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "خطا در دریافت خروجی گزارش");
+    } finally {
+      setExporting(false);
+    }
+  };
 
   if (loading && !data) {
     return (
@@ -64,13 +88,120 @@ export default function OverviewPage() {
         ? "نیازمند توجه"
         : agents.pending_approval > 0 ? "در انتظار تأیید" : "بدون عامل فعال";
 
+  const secScore = data.security_score;
+  const scoreToneColor = secScore?.tone === "ok"
+    ? CHART_COLORS.ok
+    : secScore?.tone === "danger"
+      ? CHART_COLORS.danger
+      : secScore?.tone === "warn"
+        ? CHART_COLORS.warn
+        : "var(--accent)";
+
+  const telemetry = data.telemetry;
+
   return (
     <div>
       {error && <div className="card" role="alert" style={{ marginBottom: 18 }}><ErrorState message={error} onRetry={() => setRefresh((k) => k + 1)} /></div>}
       <div className="row wrap" style={{ justifyContent: "space-between", marginBottom: 18 }}>
         <span className="small muted">آخرین همگام‌سازی: {fmtDateTime(data.generated_at)}</span>
-        <button className="btn sm" disabled={loading} onClick={() => setRefresh((k) => k + 1)}>{loading ? "در حال همگام‌سازی…" : "↻ به‌روزرسانی"}</button>
+        <div className="row" style={{ gap: 8 }}>
+          <button className="btn sm" disabled={exporting} onClick={handleExport} title="دریافت گزارش وضعیت فعلی به صورت فایل JSON">
+            <IconDownload size={14} /> {exporting ? "در حال دریافت…" : "خروجی گزارش (JSON)"}
+          </button>
+          <button className="btn sm" disabled={loading} onClick={() => setRefresh((k) => k + 1)}>
+            {loading ? "در حال همگام‌سازی…" : "↻ به‌روزرسانی"}
+          </button>
+        </div>
       </div>
+
+      {secScore && telemetry && (
+        <div className="posture-telemetry-banner">
+          <div className="card posture-card" style={{ ["--posture-color" as string]: scoreToneColor }}>
+            <div className="posture-header">
+              <span className="card-title"><IconShield size={16} /> وضعیت سلامت و امنیت شبکه</span>
+              <span className={`badge badge-${secScore.tone}`}>{secScore.level}</span>
+            </div>
+            <div className="posture-main">
+              <div className="posture-gauge">
+                <span className="posture-gauge-val">{faNum(secScore.score)}</span>
+                <span className="posture-gauge-lbl">از ۱۰۰</span>
+              </div>
+              <div className="posture-details">
+                <div className="posture-level">ارزیابی کلی: {secScore.level}</div>
+                <ul className="posture-factors">
+                  {secScore.factors.slice(0, 3).map((f, i) => (
+                    <li key={i} className="posture-factor">{f}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+            <div className="small muted">ارزیابی خودکار بر اساس هشدارهای زنده، ضربان عامل‌ها و وضعیت پایشگر Suricata</div>
+          </div>
+
+          <div className="card telemetry-card">
+            <div className="card-header" style={{ marginBottom: 8 }}>
+              <span className="card-title"><IconTerminal size={16} /> پایش زیرساخت هسته محلی</span>
+              <span className="badge badge-accent technical">{telemetry.python_version ? `Python ${telemetry.python_version}` : "Core Active"}</span>
+            </div>
+            <div className="telemetry-grid">
+              <div className="telemetry-item">
+                <div className="telemetry-label">
+                  <span>فضای ذخیره‌سازی داده</span>
+                  <span className="technical">{faNum(telemetry.disk.percent_used)}٪ مصرف‌شده</span>
+                </div>
+                <div className="telemetry-val">
+                  {faNum(telemetry.disk.free_gb)} GB آزاد <span className="small muted">از {faNum(telemetry.disk.total_gb)} GB</span>
+                </div>
+                <div className="progress-bar">
+                  <div className="progress-fill" style={{
+                    width: `${Math.min(100, telemetry.disk.percent_used)}%`,
+                    backgroundColor: telemetry.disk.percent_used > 85 ? CHART_COLORS.danger : CHART_COLORS.ok
+                  }} />
+                </div>
+              </div>
+
+              <div className="telemetry-item">
+                <div className="telemetry-label">
+                  <span>حافظه فرآیند (RSS)</span>
+                  <span className="technical">{faNum(telemetry.memory_rss_mb)} MB</span>
+                </div>
+                <div className="telemetry-val">
+                  پایگاه داده: <span className="technical">{faNum(telemetry.db_size_mb)} MB</span>
+                </div>
+                <div className="small muted" style={{ marginTop: 6 }}>
+                  پلتفرم سرور: <bdi className="technical">{telemetry.platform.split(" ")[0] || "Linux"}</bdi>
+                </div>
+              </div>
+
+              <div className="telemetry-item">
+                <div className="telemetry-label">
+                  <span>فایل لاگ Suricata (EVE)</span>
+                  <span className={`badge ${telemetry.suricata.readable ? "badge-ok" : "badge-warn"}`}>
+                    {telemetry.suricata.readable ? "خواندنی" : "غیرقابل‌دسترس"}
+                  </span>
+                </div>
+                <div className="telemetry-val">
+                  حجم لاگ: <span className="technical">{faNum(telemetry.suricata.size_mb)} MB</span>
+                </div>
+              </div>
+
+              <div className="telemetry-item">
+                <div className="telemetry-label">
+                  <span>پایش ترافیک زنده</span>
+                  <span className="badge badge-ok dot-pulse">فعال (Local)</span>
+                </div>
+                <div className="telemetry-val">
+                  {faNum(data.events.total)} رویداد کل
+                </div>
+                <div className="small muted" style={{ marginTop: 4 }}>
+                  {faNum(data.events.last_24h)} رخداد در ۲۴ ساعت گذشته
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="stats-grid">
         <StatCard label="عامل‌های فعال (آنلاین)" value={faNum(agents.active)}
           hint={`از مجموع ${faNum(agents.total)} عامل ثبت‌شده${agents.revoked ? ` — ${faNum(agents.revoked)} باطل‌شده` : ""}`}

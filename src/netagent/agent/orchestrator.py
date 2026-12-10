@@ -25,9 +25,11 @@ from typing import Any
 from netagent.agent import prompts
 from netagent.agent.llm_client import (
     LLMClient,
+    analysis_deadline,
     LLMContextTooLong,
     LLMUnavailable,
 )
+from netagent.services.ai_activity import traced_chat
 from netagent.agent.tools import (
     ToolScope,
     build_registry,
@@ -87,9 +89,8 @@ class Orchestrator:
                 pass
 
         if alert_id is not None:
-            alert = self.db.get_alert(alert_id)
+            alert = self.db.get_alert(alert_id, include_raw=False)
             if alert:
-                alert.pop("raw_json", None)
                 evidence["focused_alert"] = {
                     k: alert.get(k)
                     for k in (
@@ -119,7 +120,7 @@ class Orchestrator:
             keys = ("id", "ts", "flow_id", "src_ip", "dest_ip", "signature",
                     "signature_id", "category", "severity", "action")
             evidence["target_recent_alerts"] = [
-                {k: a.get(k) for k in keys} for a in alerts
+                {k: a.get(k) for k in keys} for a in alerts if a["id"] != alert_id
             ]
             evidence["target_alert_count_total"] = total
             evidence["target_alerts_grouped_by_flow_rule"] = self.db.alert_flow_summary(
@@ -164,22 +165,26 @@ class Orchestrator:
 
     # -- LLM plumbing ----------------------------------------------------------
 
-    def _chat_trimmed(self, messages: list[dict[str, str]]) -> str:
-        """Call the LLM; on context overflow, halve the largest user message
-        and retry once."""
+    def _chat_trimmed(self, messages, evidence, question_suffix, trace=None) -> str:
+        """Keep the question and focused evidence intact on one smaller retry."""
+        other_chars = sum(len(msg["content"]) for i, msg in enumerate(messages) if i != 1)
+        budget = self.settings.llm_max_input_chars - other_chars - len(question_suffix)
+
+        def prepared(size):
+            content = prompts.evidence_message(evidence, size) + question_suffix
+            return [messages[0], {"role": "user", "content": content}, *messages[2:]]
+
+        bounded = prepared(budget)
         try:
-            return self.llm.chat(messages)
+            return traced_chat(self.llm, bounded, trace=trace, streaming=False)
         except LLMContextTooLong:
-            trimmed = []
-            for msg in messages:
-                if msg["role"] == "user" and len(msg["content"]) > 1500:
-                    half = len(msg["content"]) // 2
-                    msg = dict(msg, content=msg["content"][:half] + "\n... [بریده شد]")
-                trimmed.append(msg)
-            return self.llm.chat(trimmed)
+            smaller = prepared((len(bounded[1]["content"]) - len(question_suffix)) // 2)
+            if smaller == bounded:
+                raise
+            return traced_chat(self.llm, smaller, trace=trace, streaming=False)
 
     def _parse_response(self, text: str) -> AgentFinal | AgentDecision | None:
-        data = LLMClient.extract_json(text)
+        data = LLMClient.extract_complete_json(text)
         if data is None:
             return None
         try:
@@ -211,6 +216,7 @@ class Orchestrator:
             "parse_retries": 0,
             "used_llm": False,
             "deadline_exceeded": False,
+            "output_budget_exceeded": False,
             "suppressed_duplicate_calls": 0,
             "total_tool_output_bytes": 0,
         }
@@ -227,16 +233,10 @@ class Orchestrator:
             tool_catalog_docs(self.registry),
             self.settings.max_tool_calls_per_investigation,
         )
-        user_msg = prompts.evidence_message(evidence)
-        if question:
-            user_msg += f"\n\nپرسش کاربر: {question[:500]}"
-        max_chars = self.settings.llm_max_input_chars
-        if len(user_msg) > max_chars:
-            user_msg = user_msg[:max_chars] + "\n... [بریده شد: محدودیت اندازه]"
-
+        question_suffix = f"\n\nپرسش کاربر: {question[:500]}" if question else ""
         messages: list[dict[str, str]] = [
             {"role": "system", "content": system},
-            {"role": "user", "content": user_msg},
+            {"role": "user", "content": ""},
         ]
 
         budget = self.settings.max_tool_calls_per_investigation
@@ -251,18 +251,19 @@ class Orchestrator:
                 return False
             return True
 
-        while meta["tool_calls_count"] < budget and turns < max_turns:
+        while (
+            meta["tool_calls_count"] < budget
+            and meta["total_tool_output_bytes"] < self.settings.max_total_tool_output_bytes
+            and turns < max_turns
+        ):
             from netagent.services.job_control import checkpoint
             checkpoint()
             turns += 1
             if not _time_left():
                 break
             try:
-                if trace is not None:
-                    trace.sent()
-                text = self._chat_trimmed(messages)
-                if trace is not None:
-                    trace.mark("RESPONSE_RECEIVED")
+                with analysis_deadline(deadline):
+                    text = self._chat_trimmed(messages, evidence, question_suffix, trace)
             except LLMUnavailable as exc:
                 meta["llm_error"] = str(exc)
                 return (
@@ -323,6 +324,8 @@ class Orchestrator:
             meta["total_tool_output_bytes"] += len(
                 json.dumps(bounded, ensure_ascii=False, default=str).encode("utf-8")
             )
+            if meta["total_tool_output_bytes"] >= self.settings.max_total_tool_output_bytes:
+                meta["output_budget_exceeded"] = True
             messages.append({"role": "assistant", "content": text[:1000]})
             messages.append({
                 "role": "user",
@@ -333,7 +336,8 @@ class Orchestrator:
         # Budget or deadline exhausted: force a final (partial) report.
         messages.append({"role": "user", "content": prompts.force_final_message()})
         try:
-            text = self._chat_trimmed(messages)
+            with analysis_deadline(deadline):
+                text = self._chat_trimmed(messages, evidence, question_suffix, trace)
         except LLMUnavailable as exc:
             meta["llm_error"] = str(exc)
             report = build_fallback_report(evidence, f"LLM در دسترس نیست: {exc}")
@@ -343,10 +347,6 @@ class Orchestrator:
         if isinstance(parsed, AgentFinal):
             report = parsed.report
             _annotate_tests_run(report, meta)
-            if meta["deadline_exceeded"]:
-                report.limitations = list(report.limitations) + [
-                    "مهلت کل بررسی به پایان رسید؛ گزارش بر پایه‌ی شواهد جمع‌آوری‌شده تا این لحظه است."
-                ]
             return report, meta
         if isinstance(parsed, AgentDecision):
             meta["llm_error"] = "مدل به‌جای گزارش نهایی دوباره ابزار خواست"
@@ -406,7 +406,7 @@ def _endpoint_evidence(db: Database, settings: Settings, target_ip: str) -> dict
 
 
 def _annotate_tests_run(report: AgentReport, meta: dict[str, Any]) -> None:
-    """Record executed tests (direct observations) into the report."""
+    """Record executed tests (direct observations) and budget limits into the report."""
     if meta.get("tool_calls"):
         report.tests_run = [
             f"{c['tool']} → {'موفق' if c.get('ok') else 'ناموفق/ردشده'}"
@@ -416,6 +416,14 @@ def _annotate_tests_run(report: AgentReport, meta: dict[str, Any]) -> None:
         report.tests_run = list(report.tests_run) + [
             f"{meta['suppressed_duplicate_calls']} فراخوانی تکراری یکسان نادیده گرفته شد"
         ]
+    if meta.get("deadline_exceeded"):
+        note = "مهلت کل بررسی به پایان رسید؛ گزارش بر پایه‌ی شواهد جمع‌آوری‌شده تا این لحظه است."
+        if note not in report.limitations:
+            report.limitations = list(report.limitations) + [note]
+    if meta.get("output_budget_exceeded"):
+        note = "سقف حجم کل خروجی ابزارها پر شد؛ گزارش بر پایه‌ی شواهد جمع‌آوری‌شده تا این لحظه است."
+        if note not in report.limitations:
+            report.limitations = list(report.limitations) + [note]
 
 
 # -- fallback reporting ------------------------------------------------------

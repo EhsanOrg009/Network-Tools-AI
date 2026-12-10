@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import pytest
 
 from netagent.agent import orchestrator as orch_mod
@@ -247,11 +248,13 @@ def test_orchestrator_untrusted_evidence_is_data(loop_settings, db):
 
     seen_messages = []
 
+    original_chat = llm.chat
+
     def fake_chat(messages, max_tokens=None):
         seen_messages.extend(messages)
-        return llm.chat(messages, max_tokens)
+        return original_chat(messages, max_tokens)
 
-    o._chat_trimmed = fake_chat
+    llm.chat = fake_chat
     report, meta = o.run(evidence)
     assert report.summary == "داده بود"
     assert meta["tool_calls"] == []
@@ -287,3 +290,30 @@ def test_build_fallback_report_structure():
     report = build_fallback_report({"database_stats": {"events": 0}}, "دلیل")
     assert isinstance(report, AgentReport)
     assert report.limitations
+
+
+def test_context_limits_keep_question_focused_alert_and_severe_witness(loop_settings, db):
+    from netagent.agent import prompts
+
+    question = "Which observation refers to this alert?"
+    focus = {"id": 42, "severity": 2, "signature": "focused signature"}
+    evidence = {"padding": "x" * 30000, "focused_alert": focus, "target_recent_alerts": [
+        {"id": i, "severity": 1 if i == 17 else 4, "signature": "sample " * 60} for i in range(23)
+    ]}
+    received = []
+
+    class Model:
+        def chat(self, messages):
+            assert sum(len(m["content"]) for m in messages) <= loop_settings.llm_max_input_chars
+            body = messages[1]["content"]
+            assert body.endswith(question)
+            data, _ = json.JSONDecoder().raw_decode(body.removeprefix(prompts.EVIDENCE_HEADER))
+            assert data["focused_alert"] == focus and data["context_limited"] and "padding" not in data
+            assert any(row["id"] == 17 for row in data["target_recent_alerts"])
+            received.append(len(body))
+            if len(received) == 1:
+                raise orch_mod.LLMContextTooLong("context length exceeded")
+            return AgentFinal(final=True, report=AgentReport(summary="complete")).model_dump_json()
+
+    report, _ = Orchestrator(db, loop_settings, llm=Model()).run(evidence, question=question)
+    assert report.summary == "complete" and len(received) == 2 and received[1] < received[0]

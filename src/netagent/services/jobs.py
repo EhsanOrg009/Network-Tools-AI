@@ -16,10 +16,25 @@ class JobQueueFull(RuntimeError):
     pass
 
 
+class _PendingJobs(queue.Queue):
+    def discard(self, job_id: str) -> bool:
+        """Release capacity and the callable when a queued job goes terminal."""
+        with self.mutex:
+            for index, (pending_id, _) in enumerate(self.queue):
+                if pending_id == job_id:
+                    del self.queue[index]
+                    self.unfinished_tasks -= 1
+                    if not self.unfinished_tasks:
+                        self.all_tasks_done.notify_all()
+                    self.not_full.notify()
+                    return True
+        return False
+
+
 class JobManager:
     def __init__(self, db, settings):
         self.db, self.settings = db, settings
-        self._queue = queue.Queue(maxsize=settings.job_queue_size)
+        self._queue = _PendingJobs(maxsize=settings.job_queue_size)
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._threads = []
@@ -47,7 +62,8 @@ class JobManager:
                 raise JobQueueFull("job queue is full")
             job_id = uuid.uuid4().hex
             self.db.create_background_job(job_id, kind, self.settings.job_timeout_seconds)
-            self._contexts[job_id] = JobContext(threading.Event())
+            self._contexts[job_id] = JobContext(threading.Event(), job_id=job_id,
+                queued_until=time.monotonic() + self.settings.job_queue_wait_seconds)
             self._queue.put_nowait((job_id, fn))
             return job_id
 
@@ -75,7 +91,12 @@ class JobManager:
             if context:
                 context.cancel.set()
             self.db.update_background_job(job_id, "cancelled", error="cancelled by administrator")
+            self._discard_pending(job_id)
             return self.get(job_id)
+
+    def _discard_pending(self, job_id):
+        if self._queue.discard(job_id):
+            self._contexts.pop(job_id, None)
 
     def _persist(self, job_id, status, **kwargs):
         # Keep a completed result in its bounded worker until storage returns;
@@ -104,6 +125,10 @@ class JobManager:
                     context = self._contexts[job_id]
                     if self.get(job_id)["status"] != "queued":
                         continue
+                    if time.monotonic() >= context.queued_until:
+                        self._persist(job_id, "failed", error="queue wait deadline exceeded")
+                        continue
+                    context.queued_until = float("inf")
                     context.deadline = time.monotonic() + self.settings.job_timeout_seconds
                     if not self._persist(job_id, "running"):
                         raise JobCancelled("shutdown before durable job claim")
@@ -126,20 +151,29 @@ class JobManager:
     def _deadlines(self):
         while not self._stop.wait(0.1):
             with self._lock:
-                for job_id, context in self._contexts.items():
-                    if time.monotonic() >= context.deadline:
+                for job_id, context in list(self._contexts.items()):
+                    if time.monotonic() >= context.queued_until:
                         try:
-                            if self.get(job_id)["status"] == "running":
+                            self.db.update_background_job(job_id, "failed", error="queue wait deadline exceeded")
+                            context.queued_until = float("inf")
+                            self._discard_pending(job_id)
+                        except sqlite3.Error:
+                            log.exception("queue wait deadline persistence unavailable")
+                    elif time.monotonic() >= context.deadline and not context.deadline_recorded:
+                        try:
+                            if (self.get(job_id) or {}).get("status") == "running":
                                 self.db.update_background_job(job_id, "failed", error="JobTimedOut: job deadline exceeded")
+                            context.deadline_recorded = True
                         except sqlite3.Error:
                             log.exception("job deadline persistence unavailable")
 
     def shutdown(self):
         self._stop.set()
         with self._lock:
-            for job_id, context in self._contexts.items():
+            for job_id, context in list(self._contexts.items()):
                 context.cancel.set()
                 self.db.update_background_job(job_id, "interrupted", error="server shutdown; not rerun")
+                self._discard_pending(job_id)
         deadline = time.monotonic() + self.settings.job_shutdown_seconds
         for thread in self._threads:
             thread.join(timeout=max(0, deadline - time.monotonic()))

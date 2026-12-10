@@ -22,10 +22,11 @@ def summary(store):
         groups = count("SELECT count(*) FROM alert_groups")
         grouped = count("SELECT count(*) FROM alert_group_members")
         estimates = {}
+        counters = dict(sql.execute("SELECT key,value FROM meta WHERE key GLOB 'intel:*'"))
         for mode in ("shadow", "enforced"):
-            observed = int(store.db.get_meta("intel:observed:" + mode) or 0)
-            admitted = int(store.db.get_meta("intel:admissions:" + mode) or 0)
-            blocked = int(store.db.get_meta("intel:capacity_refusals:" + mode) or 0)
+            observed = int(counters.get("intel:observed:" + mode) or 0)
+            admitted = int(counters.get("intel:admissions:" + mode) or 0)
+            blocked = int(counters.get("intel:capacity_refusals:" + mode) or 0)
             estimates[mode] = {
                 "observed": observed,
                 "admissions": admitted,

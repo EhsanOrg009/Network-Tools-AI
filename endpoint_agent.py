@@ -46,7 +46,6 @@ import os
 import platform
 import random
 import re
-import signal
 import secrets
 import shutil
 import signal
@@ -3487,6 +3486,8 @@ class ConsoleSession:
             return {"ok": False, "session_lost": True, "error": "interpreter pipe closed"}
         finished = all(done.wait(max(0.0, deadline - time.monotonic())) for done in self._frames)
         duration = round((time.monotonic() - started) * 1000, 1)
+        if finished and getattr(self, "_status", "ok") != "ok":
+            time.sleep(0.06)
         if not finished:
             self.kill()
         out, err = [value[:limit].decode("utf-8", "replace").replace("\r\n", "\n")
